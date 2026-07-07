@@ -1,0 +1,97 @@
+
+videos:
+  # filenames encode the recording start in UTC HH.MM (20.42 ran 711 s and
+  # 20.54 starts right where it ends -> consecutive recordings). The MP4
+  # creation_time tags are unreliable (identical across both files); the
+  # IMU cross-correlation in stage 11 refines these to sub-second.
+  - path: "/Users/prashidha/Desktop/Road test/344 pm/20.42.MP4"
+    start_time_utc: "2026-04-30 20:42:00"
+    bed_roi: [2050, 1690, 400, 140]   # plate front-edge handle slots (ref frame px)
+  # - path: "/Users/prashidha/Desktop/Road test/344 pm/20.54.MP4"
+  #   start_time_utc: "2026-04-30 20:54:00"
+  #   bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
+  # - path: "/Users/prashidha/Desktop/Road test/2 pm/19.02.MP4"
+  #   start_time_utc: "2026-04-30 19:02:00"
+  #   bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
+  # - path: "/Users/prashidha/Desktop/Road test/2 pm/19.14.MP4"
+  #   start_time_utc: "2026-04-30 19:14:00"
+  #   bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
+  # - path: "/Users/prashidha/Desktop/Road test/3 pm/20.01.MP4"
+  #   start_time_utc: "2026-04-30 20:01:00"
+  #   bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
+  # - path: "/Users/prashidha/Desktop/Road test/3 pm/20.13.MP4"
+  #   start_time_utc: "2026-04-30 20:13:00"
+  #   bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
+  
+
+output_dir: "/Users/prashidha/Desktop/Road test/extractor/output"
+models_dir: "/Users/prashidha/Desktop/Road test/extractor/models"
+
+
+
+frames:
+  analysis_stride: 3      # process every Nth frame (~10 fps effective)
+  label_stride: 90        # save every Nth frame to labeling pool (~380 frames total)
+  jpeg_quality: 92
+  blur_drop_quantile: 0.10 
+
+
+stabilize:
+  max_corners: 400
+  corner_quality: 0.01
+  corner_min_distance: 12
+  lk_win_size: 21
+  ransac_thresh_px: 3.0
+  reref_every: 100        # re-anchor reference corners every N processed frames
+                          # (~10 s — outdoor lighting changes fast on the move)
+
+printer:
+  model: "Bambu Lab A1"
+  bed_size_mm: 256.0      # verify with ruler
+  layer_height_mm: 0.2
+  bed_axis: "y"           # bed-slinger: bed oscillates along this image-plane axis
+
+classes:                  # segmentation class set (YOLO order)
+  - bed
+  - toolhead
+  - nozzle_tip
+  - printed_object
+
+autolabel:
+  n_frames: 800
+  grounding_dino_model: "IDEA-Research/grounding-dino-base"
+  sam2_weights: "sam2.1_s.pt"   # SAM2.1-small via ultralytics (auto-downloads)
+  box_threshold: 0.30
+  text_threshold: 0.25
+  prompts:
+    bed: "printer bed plate"
+    toolhead: "white extruder head of the printer"
+    nozzle_tip: "printer nozzle"
+    printed_object: "small black plastic object on the bed plate"
+
+segmentation:
+  weights: "models/yolo11s-seg-print/weights/best.pt"          # set after 04_train_seg, e.g. models/yolo11s-seg-print/best.pt
+  imgsz: 1280
+  conf: 0.30
+  max_jump_px: 80         # temporal gate: reject detections jumping more than this
+
+nozzle_gap:
+  x_window_px: 15
+  event_gap_mm: 1.5
+  event_min_frames: 5
+
+defects:
+  layer_shift_mm: 0.5
+  stringing_band_px: 40
+  roughness_highpass_px: 4
+
+timeline:
+  resample_hz: 1.0
+
+
+
+sensors:
+  gpx_path: "/Users/prashidha/Desktop/Road test/344 pm/30-Apr-2026-1604.gpx"
+  mcap_path: "/Users/prashidha/Desktop/Road test/imu_data/rosbag2_2026_04_30-20_03_46/rosbag2_2026_04_30-20_03_46_0.mcap"
+  app_dir: "/Users/prashidha/Desktop/Road test/code/app"  
+

@@ -1,0 +1,127 @@
+import json 
+from pathlib import Path
+import cv2 
+import numpy as np
+
+
+def homography_from_corners(corners_px: np.ndarray, bed_size_mm: float) -> np.ndarray:
+    dst = np.array([[0,0], [bed_size_mm, 0], [bed_size_mm, bed_size_mm], [0, bed_size_mm]],np.float32)
+    H, _ = cv2.findHomography(corners_px.astype(np.float32), dst)
+
+    return H
+
+def mm_per_px_at(corners_px: np.ndarray, bed_size_mm: float) -> dict:
+    fl, fr, br, bl = corners_px
+    front_px = np.linalg.norm(fr - fl)
+    back_px = np.linalg.norm(br - bl)
+    front_y = (fl[1] + fr[1]) / 2
+    back_y = (bl[1] + br[1]) / 2
+    s_front = bed_size_mm / front_px
+    s_back = bed_size_mm / back_px
+    slope = (s_front - s_back) / (front_y - back_y) if front_y != back_y else 0.0
+
+    return {
+        "mm_per_px_front": float(s_front),
+        "mm_per_px_back": float(s_back),
+        "front_edge_y_px": float(front_y),
+        "back_edge_y_px": float(back_y),
+        "slope_mm_per_px_per_y": float(slope),        
+    }
+
+
+def fit_bed_quad(mask: np.ndarray) -> np.ndarray | None:
+    m= (mask.astype(np.uint8)) * 255 if mask.dtype == bool else mask
+    contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    
+    c = max(contours, key = cv2.contourArea)
+    if cv2.contourArea(c) < 5000:
+        return None
+    
+    peri = cv2.arcLength(c, True)
+    for eps in (0.02, 0.03, 0.05, 0.08):
+        approx = cv2.approxPolyDP(c, eps * peri, True)
+        if len(approx) == 4:
+            return order_corners(approx.reshape(4,2).astype(np.float64))
+        
+    rect = cv2.minAreaRect(c)
+    return order_corners(cv2.boxPoints(rect).astype(np.float64))
+
+
+def order_corners(quad: np.ndarray) -> np.ndarray:
+    idx = np.argsort(quad[:,1])
+    back, front = quad[idx[:2]], quad[idx[2:]]
+    fl, fr = front[np.argsort(front[:,0])]
+    bl, br = back[np.argsort(back[:,0])]
+    return np.array([fl, fr, br, bl])
+
+
+
+class FrameScale:
+    """Per-frame metric scale from the bed quad (preferred) with a global
+    Calibration fallback when the quad is occluded or mis-fit."""
+
+    def __init__(self, bed_size_mm: float, fallback: "Calibration | None" = None):
+        self.bed_size_mm = bed_size_mm
+        self.fallback = fallback
+        self._H = None
+        self._quad = None
+
+    def update(self, quad: np.ndarray | None) -> bool:
+        """Returns True if the quad produced a usable homography."""
+        self._H, self._quad = None, None
+        if quad is None:
+            return False
+        fl, fr, br, bl = quad
+        front = np.linalg.norm(fr - fl)
+        back = np.linalg.norm(br - bl)
+        # sanity: perspective shrinks the back edge, never by more than ~2.5x
+        if front < 50 or back < 50 or not (0.4 < back / front < 1.6):
+            return False
+        self._H = homography_from_corners(quad, self.bed_size_mm)
+        self._quad = quad
+        return True
+
+    def mm_per_px(self, y_px: float) -> float | None:
+        if self._quad is not None:
+            d = mm_per_px_at(self._quad, self.bed_size_mm)
+            return d["mm_per_px_front"] + d["slope_mm_per_px_per_y"] * (
+                y_px - d["front_edge_y_px"])
+        if self.fallback is not None:
+            return self.fallback.mm_per_px(y_px)
+        return None
+
+    def px_to_bed_mm(self, pts_px: np.ndarray) -> np.ndarray | None:
+        H = self._H if self._H is not None else (
+            self.fallback.H if self.fallback is not None else None)
+        if H is None:
+            return None
+        pts = pts_px.reshape(-1, 1, 2).astype(np.float64)
+        return cv2.perspectiveTransform(pts, H).reshape(-1, 2)
+
+
+class Calibration:
+    def __init__(self, data: dict):
+        self.data = data
+        self.H = np.array(data["homography"])
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Calibration":
+        with open(path) as f:
+            return cls(json.load(f))
+
+    def save(self, path: str | Path):
+        with open(path, "w") as f:
+            json.dump(self.data, f, indent=2)
+
+    def mm_per_px(self, y_px: float) -> float:
+        """Scale at a given image row (bed-position dependent)."""
+        d = self.data
+        return d["mm_per_px_front"] + d["slope_mm_per_px_per_y"] * (
+            y_px - d["front_edge_y_px"])
+
+    def px_to_bed_mm(self, pts_px: np.ndarray) -> np.ndarray:
+        """Project image points onto the bed plane (mm coordinates)."""
+        pts = pts_px.reshape(-1, 1, 2).astype(np.float64)
+        return cv2.perspectiveTransform(pts, self.H).reshape(-1, 2)

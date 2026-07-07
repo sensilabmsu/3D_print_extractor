@@ -1,0 +1,35 @@
+# Core
+numpy
+scipy
+pandas
+pyarrow
+openpyxl
+matplotlib
+pyyaml
+tqdm
+
+# Vision
+opencv-python
+supervision
+
+# Deep learning (MPS on Apple Silicon)
+torch
+torchvision
+ultralytics            # YOLOv11-seg fine-tune + inference, device="mps"
+transformers           # Grounding DINO (IDEA-Research/grounding-dino-base), Depth Anything V2
+accelerate
+
+# SAM2 — install separately (see README):
+#   pip install "git+https://github.com/facebookresearch/sam2.git"
+
+# Change-point detection for layer steps
+ruptures
+
+# 3D export
+trimesh
+plyfile
+
+# Sensor parsers (reused from code/app)
+gpxpy
+mcap
+mcap-ros2-support
