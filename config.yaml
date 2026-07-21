@@ -4,24 +4,24 @@ videos:
   # 20.54 starts right where it ends -> consecutive recordings). The MP4
   # creation_time tags are unreliable (identical across both files); the
   # IMU cross-correlation in stage 11 refines these to sub-second.
-  - path: "/Users/prashidha/Desktop/Road test/344 pm/20.42.MP4"
-    start_time_utc: "2026-04-30 20:42:00"
+  - path: "/Users/prashidha/Desktop/New folder/2pm_video.MP4"
+    start_time_utc: "2026-04-30 19:02:00"
     bed_roi: [2050, 1690, 400, 140]   # plate front-edge handle slots (ref frame px)
-  # - path: "/Users/prashidha/Desktop/Road test/344 pm/20.54.MP4"
-  #   start_time_utc: "2026-04-30 20:54:00"
-  #   bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
-  # - path: "/Users/prashidha/Desktop/Road test/2 pm/19.02.MP4"
-  #   start_time_utc: "2026-04-30 19:02:00"
-  #   bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
-  # - path: "/Users/prashidha/Desktop/Road test/2 pm/19.14.MP4"
-  #   start_time_utc: "2026-04-30 19:14:00"
-  #   bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
-  # - path: "/Users/prashidha/Desktop/Road test/3 pm/20.01.MP4"
-  #   start_time_utc: "2026-04-30 20:01:00"
-  #   bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
-  # - path: "/Users/prashidha/Desktop/Road test/3 pm/20.13.MP4"
-  #   start_time_utc: "2026-04-30 20:13:00"
-  #   bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
+  - path: "/Users/prashidha/Desktop/New folder/2.14pm_video.MP4"
+    start_time_utc: "2026-04-30 19:14:00"
+    bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
+  - path: "/Users/prashidha/Desktop/New folder/3pm_video.MP4"
+    start_time_utc: "2026-04-30 20:01:00"
+    bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
+  - path: "/Users/prashidha/Desktop/New folder/3.13pm_video.MP4"
+    start_time_utc: "2026-04-30 20:13:00"
+    bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
+  - path: "/Users/prashidha/Desktop/New folder/3.42pm_video.MP4"
+    start_time_utc: "2026-04-30 20:42:00"
+    bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
+  - path: "/Users/prashidha/Desktop/New folder/3.54pm_video.MP4"
+    start_time_utc: "2026-04-30 20:54:00"
+    bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
   
 
 output_dir: "/Users/prashidha/Desktop/Road test/extractor/output"
@@ -51,11 +51,11 @@ printer:
   layer_height_mm: 0.2
   bed_axis: "y"           # bed-slinger: bed oscillates along this image-plane axis
 
-classes:                  # segmentation class set (YOLO order)
+classes:                  # segmentation class set (must match best.pt model.names order)
   - bed
-  - toolhead
   - nozzle_tip
   - printed_object
+  - toolhead
 
 autolabel:
   n_frames: 800

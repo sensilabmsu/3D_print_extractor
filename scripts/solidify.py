@@ -1,3 +1,22 @@
+"""[12] Solidify: build a watertight 2.5D solid of the printed object.
+
+Consumes the per-video outputs of run_seg (segmentation.parquet + masks/) and
+turns the trained YOLO printed_object masks into a metric frontal silhouette,
+then into a rounded-depth solid:
+
+  1. robust global mm/px(row) model from the bed quads (bed-slinger: the
+     scale changes as the bed moves toward/away from the camera)
+  2. select completed-object frames: confident, sharp, stabilized, not
+     occluded by the toolhead/nozzle, at the height plateau of the print
+  3. paste each mask crop back to full-frame pixels, normalize onto a common
+     0.2 mm/cell grid anchored at the object's base center, majority-vote
+  4. give every silhouette row an elliptical depth cross-section equal to its
+     visible width, then marching-cubes the voxel volume into a mesh
+
+Outputs in output/<stem>/: solid_approx.ply/.obj (mm), solid_silhouette.png,
+heightmap.png, heightmap.npy.
+"""
+
 import argparse
 import sys
 from pathlib import Path
@@ -8,789 +27,662 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import trimesh
+from scipy.ndimage import gaussian_filter
+from skimage.measure import marching_cubes
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from fe.calibrate import FrameScale, mm_per_px_at
 from fe.config import load_config, video_output_dir
-from fe.io_video import read_frame
-from fe.stabilize import warp_frame
+from fe.layers import quad_from_row
 
-VOXEL_MM = 0.5
-SIL_GRID = 900
-SIL_MM_PER_PX = 0.15     # metric grid all frame masks are voted on
-MAX_FRAMES = 40          # frames given to SAM (the expensive pass)
-PASS1_FRAMES = 150       # frames scanned for candidates; mid-print the part
-                         # is only briefly unoccluded, so cast a wide net
-PROFILE_SMOOTH_MM = 1.5
-DARK_STRICT = 55         # black PLA under overcast light
-DARK_LOOSE = 100         # spill filter: plate/shadow are lighter than this
-MIN_ACCEPTED = 6
-CROP_PAD = 120
-BRIGHT_TOOLHEAD = 170        # white "Bambu Lab" body above the fan shroud
-TOOLHEAD_BAND_MM = (1.5, 6.0)  # band above a blob checked for that body
-TOOLHEAD_BRIGHT_FRAC = 0.30
-ALIGN_MAX_SHIFT = 20         # px on the metric grid (= 3 mm)
-ALIGN_SCALES = (0.97, 0.985, 1.0, 1.015, 1.03)  # per-frame mm/px error ~±2%
+MASK_PAD = 10          # must equal pad in fe/segment.py:save_object_mask
+GRID_MM = 0.2          # metric grid pitch = layer height
+CANVAS_MM = 64.0       # silhouette canvas extent
+BASE_ROW_OFF = 8       # grid rows kept below the object base
+CONF_MIN = 0.50
+MIN_MASK_PX = 200
+OCCL_MAX_FRAC = 0.05   # toolhead/nozzle box overlap over object box
+HEIGHT_PLATEAU = 0.95  # keep frames at >= 95% of the P95 object height
+MIN_FRAMES = 8
+MAX_FRAMES = 150
 VOTE_THR = 0.5
-OPEN_VOTE = 0.35             # abstainers vote no, so demand a third of frames
-OPEN_MIN_MM2 = 4.0
-OPEN_SEED_PCT = 20           # darkest slice of the part that seeds openings
-CARVE_FRAC = 0.6             # pocket depth as fraction of local full depth
+ALIGN_MAX_PX = 10      # +-2 mm x-shift refinement on the grid
+MIN_QUAD_SAMPLES = 10
+LEGACY_MM_PER_PX = 0.15  # grid pitch of legacy masks_cache.npz / 900px PNGs
+MIN_CACHE_FRAMES = 8
+FRESH_SAMPLES = 140    # frames sampled from the video in --fresh mode
+FRESH_CONF_RELAX = 0.35  # fallback conf when too few frames pass CONF_MIN
+
+QUAD_COLS = [f"bed_q{i}{a}" for i in range(4) for a in "xy"]
 
 
+# ---------------------------------------------------------------- loading
 
-QCOLS = [f"bed_q{i}{a}" for i in range(4) for a in "xy"]
+def load_stage_outputs(out_dir: Path) -> tuple[pd.DataFrame, pd.Series]:
+    seg = pd.read_parquet(out_dir / "segmentation.parquet")
+    frames = pd.read_parquet(out_dir / "frames.parquet")
+    seg = seg.merge(frames[["frame_idx", "blur_score", "is_blurry"]],
+                    on="frame_idx", how="left")
+    meta = pd.read_parquet(out_dir / "video_meta.parquet").iloc[0]
+    return seg, meta
+
+
+def verify_class_sanity(seg: pd.DataFrame) -> None:
+    """Refuse to run on parquets produced with the old swapped class order
+    (toolhead was labeled printed_object, so every saved mask is the
+    toolhead)."""
+    stale_msg = (
+        "segmentation.parquet looks like it was produced with the old swapped "
+        "class order in config.yaml (printed_object <-> toolhead). Fix the "
+        "classes list to match best.pt (bed, nozzle_tip, printed_object, "
+        "toolhead) and re-run scripts/run_seg.py for this video."
+    )
+    if "printed_object_conf" not in seg.columns:
+        raise RuntimeError("no printed_object detections in segmentation.parquet")
+    if "toolhead_conf" not in seg.columns:
+        raise RuntimeError(stale_msg)
+
+    # object base must sit on the bed plane, near the bed's back edge or
+    # below it in the image; the toolhead floats well above the plane
+    need = ["printed_object_y2", "bed_q2y", "bed_q3y"]
+    if all(c in seg.columns for c in need):
+        have = seg.dropna(subset=need)
+        if len(have) >= 20:
+            back_y = np.median((have["bed_q2y"] + have["bed_q3y"]) / 2)
+            obj_y2 = np.median(have["printed_object_y2"])
+            if obj_y2 < back_y - 40:
+                raise RuntimeError(stale_msg)
+
+
+# ---------------------------------------------------------------- scale
+
+def fit_scale_from_quads(quads: list[np.ndarray], bed_size_mm: float):
+    """Robust global mm_per_px(y) from pooled trusted bed quads. For a
+    ground plane 1/(mm/px) is linear in the image row, so fit that with MAD
+    outlier rejection."""
+    fs = FrameScale(bed_size_mm)
+    ys, ss = [], []
+    for quad in quads:
+        if quad is None or not fs.update(quad):
+            continue
+        d = mm_per_px_at(quad, bed_size_mm)
+        ys += [d["front_edge_y_px"], d["back_edge_y_px"]]
+        ss += [d["mm_per_px_front"], d["mm_per_px_back"]]
+    if len(ss) < MIN_QUAD_SAMPLES:
+        return None
+
+    y = np.array(ys)
+    u = 1.0 / np.array(ss)  # px per mm, linear in y on a ground plane
+    keep = np.ones(len(y), bool)
+    coef = np.polyfit(y, u, 1)
+    for _ in range(3):
+        resid = np.abs(u - np.polyval(coef, y))
+        mad = np.median(resid[keep]) + 1e-9
+        keep = resid <= 3.0 * 1.4826 * mad
+        if keep.sum() < 2:
+            break
+        coef = np.polyfit(y[keep], u[keep], 1)
+
+    def scale_fn(y_px: float) -> float | None:
+        upx = np.polyval(coef, y_px)
+        return float(1.0 / upx) if upx > 1e-6 else None
+
+    return scale_fn
 
 
 def fit_scale_model(seg: pd.DataFrame, bed_size_mm: float):
-    """Global mm-per-px(row) line + the quads consistent with it.
-
-    The bed slides inside one fixed plane, so the metric scale of a point on
-    the plate is a single function of its image row for the whole video.
-    Fitting it robustly over every detected quad rejects the bad fits —
-    partial quads when the toolhead occludes the plate edge, and
-    minAreaRect fallbacks with no perspective."""
-    if not set(QCOLS) <= set(seg.columns):
-        return None, None
-    q = seg[["frame_idx"] + QCOLS].dropna()
-    samples, rows = [], []
-    for _, r in q.iterrows():
-        quad = r[QCOLS].to_numpy().reshape(4, 2).astype(np.float64)
-        fl, fr, br, bl = quad
-        front, back = np.linalg.norm(fr - fl), np.linalg.norm(br - bl)
-        if front < 50 or back < 50:
-            continue
-        d = mm_per_px_at(quad, bed_size_mm)
-        # real perspective always shrinks the back edge noticeably
-        if not 1.05 < d["mm_per_px_back"] / d["mm_per_px_front"] < 2.5:
-            continue
-        samples.append([(d["front_edge_y_px"], d["mm_per_px_front"]),
-                        (d["back_edge_y_px"], d["mm_per_px_back"])])
-        rows.append(r)
-    if len(samples) < 10:
-        return None, None
-    pts = np.array(samples).reshape(-1, 2)
-    # ground-plane perspective: mm/px = 1/(p*y + q) (hyperbolic in the row,
-    # linear in its reciprocal), so fit the reciprocal robustly
-    inv = 1.0 / pts[:, 1]
-    good = np.ones(len(pts), bool)
-    for _ in range(4):
-        p, q = np.polyfit(pts[good, 0], inv[good], 1)
-        res = np.abs(inv - (p * pts[:, 0] + q))
-        mad = np.median(res[good]) + 1e-9
-        good = res < 4 * mad
-    # a quad is trusted only if both its scale samples sit on the line
-    ok = good.reshape(-1, 2).all(axis=1)
-    good_quads = pd.DataFrame(rows)[ok.tolist()].reset_index(drop=True) \
-        if ok.any() else None
-    if good_quads is None or len(good_quads) < 5:
-        return None, None
-    return (lambda y: 1.0 / max(1e-9, p * y + q)), good_quads
-
-
-def quad_lookup(good_quads: pd.DataFrame):
-    """frame_idx -> nearest-in-time trusted bed quad."""
-    idx = good_quads.sort_values("frame_idx").set_index("frame_idx")
-
-    def at(fi: int) -> np.ndarray:
-        i = idx.index.get_indexer([fi], method="nearest")[0]
-        return idx.iloc[i][QCOLS].to_numpy().reshape(4, 2).astype(np.float64)
-    return at
-
-
-def looks_like_toolhead(gray: np.ndarray, comp: np.ndarray, s_mm: float,
-                        nozzle_xy: tuple[float, float] | None) -> bool:
-    """The fan shroud hangs directly off the white toolhead body, so a
-    narrow band just above its top edge is bright. Above the real part
-    there is always grey plate/background — even with the head hovering
-    there is a visible gap; when the nozzle actually touches the part the
-    two blobs merge and that frame has no clean view of the part top
-    anyway, so rejecting it too is correct."""
-    ys, xs = np.where(comp)
-    ytop = ys.min()
-    topx = xs[ys < ytop + max(3, int(1.0 / s_mm))]
-    # middle of the top edge only — the shroud's sloped corners see past
-    # the toolhead into the background
-    x0, x1 = topx.min(), topx.max()
-    cx0 = int(x0 + 0.2 * (x1 - x0))
-    cx1 = max(cx0 + 1, int(x0 + 0.8 * (x1 - x0)) + 1)
-    y_a = ytop - int(TOOLHEAD_BAND_MM[1] / s_mm)
-    y_b = ytop - int(TOOLHEAD_BAND_MM[0] / s_mm)
-    if y_b <= 0:
-        return True  # blob runs off the frame top: cannot prove it's the part
-    band = gray[max(0, y_a):y_b, cx0:cx1]
-    if band.size and (band > BRIGHT_TOOLHEAD).mean() > TOOLHEAD_BRIGHT_FRAC:
-        return True
-    if nozzle_xy is not None:
-        # the part never rises above the nozzle while attached to it;
-        # the shroud surrounds the nozzle and extends well above it
-        nx, ny = nozzle_xy
-        pad = int(2.0 / s_mm)
-        if (xs.min() - pad <= nx <= xs.max() + pad
-                and ytop - pad <= ny <= ys.max() + pad
-                and ytop < ny - pad):
-            return True
-    return False
-
-
-def plate_candidates(frame: np.ndarray, gray: np.ndarray, quad: np.ndarray,
-                     fs: FrameScale, scale_fn, bed_size_mm: float,
-                     nozzle_xy: tuple[float, float] | None = None
-                     ) -> tuple[list[dict], int]:
-    """Near-black blobs that could be the printed part.
-
-    The toolhead's fan shroud is also black and also hangs inside the plate
-    polygon, so no single-frame rule separates them reliably. Every blob
-    whose base projects into the bed square is returned with that projected
-    base; the caller clusters bases across frames — the part is bolted to
-    the plate, so only its base is stationary in bed coordinates."""
-    plate = np.zeros(gray.shape, np.uint8)
-    cv2.fillPoly(plate, [quad.astype(np.int32)], 255)
-    # interior only — the plate's edge, handle slots and print bed label are
-    # dark and must not become candidates
-    plate = cv2.erode(plate, np.ones((41, 41), np.uint8))
-    dark = ((gray < DARK_STRICT) & (plate > 0)).astype(np.uint8)
-    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    n, lab, _, _ = cv2.connectedComponentsWithStats(dark)
-    h, w = gray.shape
-    out = []
-    n_head = 0
-    for i in range(1, n):
-        comp = lab == i
-        if comp.sum() < 400:
-            continue
-        ys, xs = np.where(comp)
-        ybot = float(ys.max())
-        xbot = float(np.median(xs[ys > ybot - 5]))
-        base = fs.px_to_bed_mm(np.array([xbot, ybot]))
-        s_mm = float(scale_fn(ybot))
-        if base is None or s_mm <= 0:
-            continue
-        bx, by = base[0]
-        if not (-20 <= bx <= bed_size_mm + 20
-                and -20 <= by <= bed_size_mm + 20):
-            continue
-        # plausible part shape: not a purge line, not a speck
-        h_mm = (ys.max() - ys.min()) * s_mm
-        w_mm = (xs.max() - xs.min()) * s_mm
-        if not (5 <= h_mm <= 110 and 5 <= w_mm <= 110 and w_mm / h_mm < 5):
-            continue
-        if looks_like_toolhead(gray, comp, s_mm, nozzle_xy):
-            n_head += 1
-            continue
-        x1, y1 = max(0, xs.min() - CROP_PAD), max(0, ys.min() - CROP_PAD)
-        x2, y2 = min(w, xs.max() + CROP_PAD), min(h, ys.max() + CROP_PAD)
-        out.append({"crop": frame[y1:y2, x1:x2].copy(),
-                    "gray": gray[y1:y2, x1:x2].copy(),
-                    "comp": comp[y1:y2, x1:x2],
-                    "base": (float(bx), float(by)), "s_mm": float(s_mm)})
-    # a handful of the biggest blobs per frame is plenty
-    out.sort(key=lambda d: d["comp"].sum(), reverse=True)
-    return out[:4], n_head
-
-
-def seed_points(comp: np.ndarray, gray: np.ndarray, mm_per_px: float):
-    """Positive prompts low on the blob (certainly the part — it rests on
-    the plate), negatives above it (never the part; when the blob is taller
-    than any plausible print the fan shroud has merged into it, so also
-    negate the blob's own top)."""
-    ys, xs = np.where(comp)
-    ytop, ybot = ys.min(), ys.max()
-    pts, labs = [], []
-    for q in (0.55, 0.75, 0.9):
-        y = int(ytop + q * (ybot - ytop))
-        row = xs[ys == y]
-        for dy in range(1, 10):
-            if len(row):
-                break
-            row = xs[np.abs(ys - y) <= dy]
-        if len(row):
-            pts.append([int(np.median(row)), y])
-            labs.append(1)
-    top_x = int(np.median(xs[ys < ytop + 10]))
-    # negative just above the part: climb until clearly off the black part
-    # (the blob may be clipped short by the plate polygon, so the pixel
-    # right above its top can still be part)
-    ny = ytop - 6
-    while ny > 5 and gray[ny, top_x] < DARK_LOOSE + 20:
-        ny -= 3
-    if ny > 5:
-        pts.append([top_x, ny])
-        labs.append(0)
-    if (ybot - ytop) * mm_per_px > 80:  # taller than any plausible print
-        pts.append([top_x, ytop + 12])
-        labs.append(0)
-    return pts, labs
-
-
-def sam_object_mask(sam, cand: dict) -> tuple[np.ndarray, np.ndarray] | None:
-    """SAM2 mask of the printed part on a hi-res crop, validated against the
-    dark blob so toolhead/plate grabs are rejected. Returns (mask, vis) in
-    crop coordinates."""
-    crop, gray, comp = cand["crop"], cand["gray"], cand["comp"]
-    ys, xs = np.where(comp)
-    pts, labs = seed_points(comp, gray, cand["s_mm"])
-    if labs.count(1) < 2:
+    """Global mm_per_px(y) from every bed quad stored in the parquet."""
+    if not all(c in seg.columns for c in QUAD_COLS):
         return None
-    res = sam(crop, points=[pts], labels=[labs], verbose=False)[0]
-    if res.masks is None or len(res.masks.data) == 0:
-        return None
-    m = res.masks.data.cpu().numpy()[0] > 0.5
-    if m.shape != gray.shape:
-        m = cv2.resize(m.astype(np.uint8), gray.shape[::-1],
-                       interpolation=cv2.INTER_NEAREST).astype(bool)
-    # the part is black — drop spill onto plate, shadow or grey gantry
-    m &= gray < DARK_LOOSE
-    m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN,
-                         np.ones((3, 3), np.uint8))
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(m)
-    if n < 2:
-        return None
-    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    m = lab == best
-
-    # sanity vs the seeded blob: similar size, same footprint, still black.
-    # The blob only holds the near-black pixels and may be clipped by the
-    # plate polygon, so a complete part mask runs ~1-3x its area.
-    area, carea = float(m.sum()), float(comp.sum())
-    mys, mxs = np.where(m)
-    if not (0.6 * carea <= area <= 4.0 * carea):
-        return None
-    if abs(int(mys.max()) - int(ys.max())) > 20:
-        return None
-    if float(gray[m].mean()) > 75:
-        return None
-    if (mxs.max() - mxs.min()) > 1.6 * (xs.max() - xs.min()):
-        return None
-
-    vis = crop.copy()
-    vis[m] = (0.55 * vis[m] + 0.45 * np.array([0, 255, 0])).astype(np.uint8)
-    for (px, py), l in zip(pts, labs):
-        cv2.circle(vis, (int(px), int(py)), 5,
-                   (0, 0, 255) if l else (255, 0, 0), -1)
-    return m, vis
+    quads = [quad_from_row(r)
+             for _, r in seg.dropna(subset=QUAD_COLS).iterrows()]
+    return fit_scale_from_quads(quads, bed_size_mm)
 
 
-def opening_evidence(sam, crop: np.ndarray, gray: np.ndarray,
-                     mask: np.ndarray, s_mm: float) -> np.ndarray:
-    """Float {0,1} map of openings (the bore) inside the part mask.
+def scale_for_row(row, fs: FrameScale, scale_model) -> float | None:
+    """mm/px at the object's base row. The pooled global model wins: the bed
+    plane is fixed in the stabilized reference so scale is a static function
+    of the image row, while single-frame quads are often half-bed fits when
+    the toolhead or the grown object occludes part of the plate."""
+    y_ref = float(row["printed_object_y2"])
+    if scale_model is not None:
+        return scale_model(y_ref)
+    quad = quad_from_row(row)
+    if quad is not None and fs.update(quad):
+        return fs.mm_per_px(y_ref)
+    return None
 
-    Shading on black PLA is nearly as dark as a cavity, so darkness alone
-    cannot trace an opening — the darkest slice of the part only *seeds*
-    candidates. SAM prompted at a seed with far-away negatives traces the
-    actual rim; containment, size and solidity then reject grabs of the
-    whole part or of diffuse shade, so a frame with no real opening
-    abstains (all-zero) and votes no."""
-    zeros = np.zeros(gray.shape, np.float32)
-    core = cv2.erode(mask.astype(np.uint8),
-                     np.ones((max(3, int(1.0 / s_mm)),) * 2, np.uint8)) > 0
-    vals = gray[core]
-    if len(vals) < 500:
-        return zeros
-    t = np.percentile(vals, OPEN_SEED_PCT)
-    dark = (core & (gray < t)).astype(np.uint8)
-    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    nd, dl, ds, _ = cv2.connectedComponentsWithStats(dark)
-    if nd < 2:
-        return zeros
-    out = zeros.copy()
-    cys, cxs = np.where(core)
-    msum = float(core.sum())
-    order = np.argsort(-ds[1:, cv2.CC_STAT_AREA]) + 1
-    for c in order[:2]:
-        if ds[c, cv2.CC_STAT_AREA] < (2.0 / s_mm) ** 2:
-            break
-        # seed at the component's deepest interior point
-        dt = cv2.distanceTransform((dl == c).astype(np.uint8),
-                                   cv2.DIST_L2, 3)
-        py, px = np.unravel_index(int(np.argmax(dt)), dt.shape)
-        # negatives on the part far from the seed, spread by quadrant
-        d2 = np.hypot(cxs - px, cys - py)
-        far = d2 > 0.6 * d2.max()
-        ang = np.arctan2(cys[far] - py, cxs[far] - px)
-        pts, labs = [[int(px), int(py)]], [1]
-        for a0 in (-np.pi, -np.pi / 2, 0, np.pi / 2):
-            sel = (ang >= a0) & (ang < a0 + np.pi / 2)
-            if sel.any():
-                i = np.argmax(d2[far][sel])
-                pts.append([int(cxs[far][sel][i]), int(cys[far][sel][i])])
-                labs.append(0)
-        if labs.count(0) < 2:
+
+# ---------------------------------------------------------------- selection
+
+def box_overlap_frac(a, b) -> float:
+    """Intersection area over area of box a; 0 when b is absent."""
+    if any(v is None or (isinstance(v, float) and np.isnan(v)) for v in b):
+        return 0.0
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    area = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
+    return ix * iy / area
+
+
+def _box(row, cls: str):
+    return [row.get(f"{cls}_{k}", np.nan) for k in ("x1", "y1", "x2", "y2")]
+
+
+def select_frames(seg: pd.DataFrame, bed_size_mm: float, scale_model) -> pd.DataFrame:
+    """Confident, sharp, stabilized, unoccluded frames at the height plateau,
+    with a per-frame mm/px scale attached."""
+    fs = FrameScale(bed_size_mm)
+    cands = []
+    for _, row in seg.iterrows():
+        if not isinstance(row.get("object_mask_file"), str):
             continue
-        res = sam(crop, points=[pts], labels=[labs], verbose=False)[0]
-        if res.masks is None or len(res.masks.data) == 0:
+        if not (row.get("printed_object_conf", 0) >= CONF_MIN):
             continue
-        om = res.masks.data.cpu().numpy()[0] > 0.5
-        if om.shape != gray.shape:
-            om = cv2.resize(om.astype(np.uint8), gray.shape[::-1],
-                            interpolation=cv2.INTER_NEAREST).astype(bool)
-        area = float(om.sum())
-        if not (0.02 * msum <= area <= 0.5 * msum):
+        if not (row.get("printed_object_area_px", 0) >= MIN_MASK_PX):
             continue
-        if (om & core).sum() / max(1.0, area) < 0.9:
+        if not row.get("stabilized", False):
             continue
-        cnts, _ = cv2.findContours(om.astype(np.uint8), cv2.RETR_EXTERNAL,
-                                   cv2.CHAIN_APPROX_SIMPLE)
-        hull = cv2.convexHull(max(cnts, key=cv2.contourArea))
-        if area / max(1.0, cv2.contourArea(hull)) < 0.85:
+        if bool(row.get("is_blurry", False)):
             continue
-        out[om] = 1.0
+        obj = _box(row, "printed_object")
+        if (box_overlap_frac(obj, _box(row, "toolhead")) > OCCL_MAX_FRAC
+                or box_overlap_frac(obj, _box(row, "nozzle_tip")) > OCCL_MAX_FRAC):
+            continue
+        s = scale_for_row(row, fs, scale_model)
+        if s is None or s <= 0:
+            continue
+        cands.append({
+            "frame_idx": int(row["frame_idx"]),
+            "object_mask_file": row["object_mask_file"],
+            "box": obj,
+            "s_mm": float(s),
+            "h_mm": float((obj[3] - obj[1]) * s),
+        })
+    cand = pd.DataFrame(cands)
+    if cand.empty:
+        return cand
+
+    h95 = np.percentile(cand["h_mm"], 95)
+    used = cand[cand["h_mm"] >= HEIGHT_PLATEAU * h95]
+    if len(used) < MIN_FRAMES:  # relax: top quartile of heights
+        used = cand[cand["h_mm"] >= np.percentile(cand["h_mm"], 75)]
+    if len(used) > MAX_FRAMES:
+        idx = np.linspace(0, len(used) - 1, MAX_FRAMES).round().astype(int)
+        used = used.iloc[np.unique(idx)]
+    return used.reset_index(drop=True)
+
+
+# ---------------------------------------------------------------- silhouette
+
+GRID_N = int(CANVAS_MM / GRID_MM)
+BASE_ROW = GRID_N - 1 - BASE_ROW_OFF
+
+
+def mask_pixels_fullframe(crop_path: Path, box_xyxy, frame_w: int, frame_h: int):
+    """Exact inverse of fe.segment.save_object_mask: paste the padded crop
+    back into full-frame pixel coordinates."""
+    x1, y1, x2, y2 = [int(v) for v in box_xyxy]
+    x1, y1 = max(0, x1 - MASK_PAD), max(0, y1 - MASK_PAD)
+    x2, y2 = min(frame_w, x2 + MASK_PAD), min(frame_h, y2 + MASK_PAD)
+    crop = cv2.imread(str(crop_path), cv2.IMREAD_GRAYSCALE)
+    if crop is None or crop.shape != (y2 - y1, x2 - x1):
+        return None
+    ys, xs = np.where(crop > 127)
+    if len(ys) < 20:
+        return None
+    return ys + y1, xs + x1
+
+
+def frame_silhouette(ys: np.ndarray, xs: np.ndarray, s: float) -> np.ndarray | None:
+    """One frame's mask on the common metric grid, anchored at base center."""
+    y_base = np.percentile(ys, 99)
+    bottom = ys >= y_base - 2.0 / s  # bottom ~2 mm: stable anchor as the
+    cx = np.median(xs[bottom])       # object grows only at the top
+    gx = np.round((xs - cx) * s / GRID_MM).astype(int) + GRID_N // 2
+    gy = BASE_ROW - np.round((y_base - ys) * s / GRID_MM).astype(int)
+    ok = (gx >= 0) & (gx < GRID_N) & (gy >= 0) & (gy < GRID_N)
+    if ok.sum() < 20:
+        return None
+    sil = np.zeros((GRID_N, GRID_N), np.uint8)
+    sil[gy[ok], gx[ok]] = 1
+    return cv2.morphologyEx(sil, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+
+
+def shift_x(img: np.ndarray, dx: int) -> np.ndarray:
+    out = np.roll(img, dx, axis=1)
+    if dx > 0:
+        out[:, :dx] = 0
+    elif dx < 0:
+        out[:, dx:] = 0
     return out
 
 
-def align_canvases(stack: np.ndarray, aux: np.ndarray
-                   ) -> tuple[np.ndarray, np.ndarray]:
-    """Footprint anchoring is only good to a few px and per-frame mm/px
-    carries ~2% error; the resulting smear at the vote melts small
-    features (flange tabs). Refine each canvas against the median shape
-    by a small isotropic scale + translation, applying the same transform
-    to the opening-evidence canvas."""
-    g = stack.shape[1]
-    ax, ay = g // 2, g - 60  # the footprint anchor stays pinned
-    hann = cv2.createHanningWindow((g, g), cv2.CV_32F)
-    out, aux0, aux = stack.copy(), aux, aux.copy()
-    for _ in range(2):  # build median -> realign -> rebuild
-        refm = out.mean(axis=0) > 0.5
-        refb = cv2.GaussianBlur(refm.astype(np.float32), (0, 0), 3)
-        for i in range(len(stack)):
-            src = stack[i].astype(np.float32)  # always warp the original
-            best_iou, best_M = 0.0, None
-            for s in ALIGN_SCALES:
-                M = np.array([[s, 0, (1 - s) * ax], [0, s, (1 - s) * ay]],
-                             np.float64)
-                scaled = cv2.warpAffine(src, M, (g, g))
-                (dx, dy), _ = cv2.phaseCorrelate(
-                    refb, cv2.GaussianBlur(scaled, (0, 0), 3), hann)
-                # IoU arbitrates the phase-correlation sign convention
-                for sgn in ((0, 0), (dx, dy), (-dx, -dy)):
-                    if np.hypot(*sgn) > ALIGN_MAX_SHIFT:
-                        continue
-                    M2 = M.copy()
-                    M2[:, 2] += sgn
-                    cand = cv2.warpAffine(src, M2, (g, g)) > 0.5
-                    iou = (cand & refm).sum() / max(1, (cand | refm).sum())
-                    if iou > best_iou:
-                        best_iou, best_M = iou, M2
-            if best_M is not None:
-                out[i] = cv2.warpAffine(src, best_M, (g, g)) > 0.5
-                aux[i] = cv2.warpAffine(aux0[i], best_M, (g, g))
-    return out, aux
+def refine_shift(sil: np.ndarray, votes: np.ndarray, n: int) -> int:
+    """Small horizontal alignment against the running majority silhouette."""
+    if n < 5:
+        return 0
+    ref = votes / n > VOTE_THR
+    if not ref.any():
+        return 0
+    best_dx, best_iou = 0, -1.0
+    for dx in range(-ALIGN_MAX_PX, ALIGN_MAX_PX + 1):
+        cand = shift_x(sil, dx).astype(bool)
+        union = np.logical_or(cand, ref).sum()
+        iou = np.logical_and(cand, ref).sum() / union if union else 0.0
+        if iou > best_iou:
+            best_iou, best_dx = iou, dx
+    return best_dx
 
 
-def final_silhouette(seg: pd.DataFrame, frames: pd.DataFrame,
-                     video_path: Path, stab: pd.DataFrame,
-                     last_seconds: float, fps: float, bed_size_mm: float,
-                     debug_out: Path | None = None
-                     ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Median-vote silhouette over sharp frames near the end of the video,
-    with per-frame SAM2 masks normalized to a common metric scale. Returns
-    (silhouette, voted dark openings) or None."""
-    from ultralytics import SAM
-    df = seg.merge(frames[["frame_idx", "blur_score", "is_blurry"]],
-                   on="frame_idx")
-    df = df[~df.is_blurry]
-    cutoff = df.frame_idx.max() - last_seconds * fps
-    df = df[df.frame_idx >= cutoff]
-    scale_fn, good_quads = fit_scale_model(seg, bed_size_mm)
-    if scale_fn is None:
-        print(f"[12] {video_path.stem}: no consistent bed quads for scale")
-        return None
-    quad_at = quad_lookup(good_quads)
-    # the bed slings while printing, so a quad more than ~1 s away no longer
-    # says where the plate is — keep only frames with a fresh trusted quad
-    quad_fis = good_quads.frame_idx.to_numpy()
-    gap = np.abs(df.frame_idx.to_numpy()[:, None]
-                 - quad_fis[None, :]).min(axis=1)
-    df = df[gap <= fps].nlargest(PASS1_FRAMES, "blur_score")
-    if len(df) < MIN_ACCEPTED:
-        return None
-
-    # pass 1: dark-blob candidates per frame with bed-plane base locations
-    fs = FrameScale(bed_size_mm)
-    per_frame: list[tuple[float, list[dict]]] = []
-    n_head_total = 0
-    has_nozzle = "nozzle_tip_x1" in df.columns
-    for r in df.itertuples():
-        fi = int(r.frame_idx)
-        frame = read_frame(video_path, fi)
-        if fi in stab.index and stab.loc[fi]["ok"]:
-            s = stab.loc[fi]
-            M = np.array([[s.m0, s.m1, s.m2], [s.m3, s.m4, s.m5]])
-            frame = warp_frame(frame, M)
-        quad = quad_at(fi)
-        if not fs.update(quad):
+def accumulate(used: pd.DataFrame, masks_dir: Path,
+               frame_w: int, frame_h: int) -> tuple[np.ndarray | None, int]:
+    votes = np.zeros((GRID_N, GRID_N), np.float32)
+    n = 0
+    for _, r in used.iterrows():
+        px = mask_pixels_fullframe(masks_dir / r["object_mask_file"],
+                                   r["box"], frame_w, frame_h)
+        if px is None:
             continue
-        nozzle_xy = None
-        if has_nozzle and pd.notna(r.nozzle_tip_x1):
-            nozzle_xy = ((r.nozzle_tip_x1 + r.nozzle_tip_x2) / 2,
-                         (r.nozzle_tip_y1 + r.nozzle_tip_y2) / 2)
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        cands, n_head = plate_candidates(frame, gray, quad, fs, scale_fn,
-                                         bed_size_mm, nozzle_xy)
-        n_head_total += n_head
-        if cands:
-            per_frame.append((float(r.blur_score), cands))
-
-    # The part is bolted to the plate: across frames its projected base
-    # stays put in a tight cluster. The fan shroud also recurs, but it is
-    # elevated, and an elevated point always projects BEHIND its true spot
-    # on the bed plane — so among well-supported clusters the most forward
-    # one (smallest bed y) is the part.
-    bases = np.array([c["base"] for _, cands in per_frame for c in cands])
-    if len(bases) < MIN_ACCEPTED:
-        why = (f" ({n_head_total} blobs rejected as toolhead shroud — part "
-               "occluded, likely a mid-print video)"
-               if n_head_total > len(bases) else "")
-        print(f"[12] {video_path.stem}: only {len(bases)} clean part "
-              f"candidates in the last {last_seconds:.0f}s{why}")
-        return None
-    support = np.array([
-        sum(1 for _, cands in per_frame
-            if min(np.hypot(c["base"][0] - b[0], c["base"][1] - b[1])
-                   for c in cands) <= 15.0)
-        for b in bases])
-    strong = support >= max(MIN_ACCEPTED, int(0.5 * support.max()))
-    if not strong.any():
-        print(f"[12] {video_path.stem}: no stable base cluster "
-              f"(best support {int(support.max())} frames)")
-        return None
-    # purge waste and plate-edge artifacts cluster at the rim; prints land
-    # in the plate interior, so an interior cluster wins even with weaker
-    # support (mid-print the part is often the rarer clean detection)
-    interior = ((bases[:, 0] > 25) & (bases[:, 0] < bed_size_mm - 25)
-                & (bases[:, 1] > 25) & (bases[:, 1] < bed_size_mm - 25))
-    for pick in (strong & interior, (support >= MIN_ACCEPTED) & interior,
-                 strong):
-        if pick.any():
-            break
-    b0 = bases[pick][np.argmin(bases[pick, 1])]
-    inl = bases[np.hypot(bases[:, 0] - b0[0], bases[:, 1] - b0[1]) <= 15.0]
-    part_xy = np.median(inl, axis=0)
-    print(f"[12] {video_path.stem}: {len(per_frame)} frames with candidates, "
-          f"part base at bed ({part_xy[0]:.0f}, {part_xy[1]:.0f}) mm, "
-          f"support {int(support.max())}")
-
-    # pass 2: SAM on the cluster-consistent blob of each frame — capped at
-    # the MAX_FRAMES sharpest, since pass 1 casts a much wider net
-    sam = SAM(str(Path(__file__).resolve().parent.parent / "sam2.1_s.pt"))
-    canvases, aux_canvases, vis_tiles = [], [], []
-    n_off, n_sam, n_size = 0, 0, 0
-    matched = []
-    for blur, cands in per_frame:
-        cand = min(cands, key=lambda c: np.hypot(c["base"][0] - part_xy[0],
-                                                 c["base"][1] - part_xy[1]))
-        if np.hypot(cand["base"][0] - part_xy[0],
-                    cand["base"][1] - part_xy[1]) > 15.0:
-            n_off += 1
+        sil = frame_silhouette(px[0], px[1], r["s_mm"])
+        if sil is None:
             continue
-        matched.append((blur, cand))
-    matched.sort(key=lambda t: -t[0])
-    for blur, cand in matched[:MAX_FRAMES]:
-        got = sam_object_mask(sam, cand)
-        if got is None:
-            n_sam += 1
-            continue
-        mask, vis = got
+        votes += shift_x(sil, refine_shift(sil, votes, n)).astype(np.float32)
+        n += 1
+    if n < MIN_FRAMES:
+        return None, n
+    return (votes / n > VOTE_THR).astype(np.uint8), n
 
-        # normalize to the common metric grid: the bed slings along Y, so
-        # mm/px varies frame to frame
-        f = cand["s_mm"] / SIL_MM_PER_PX
-        mm_mask = cv2.resize(mask.astype(np.uint8), None, fx=f, fy=f,
-                             interpolation=cv2.INTER_NEAREST)
-        ys, xs = np.where(mm_mask > 0)
-        if len(ys) < 50:
-            n_size += 1
-            continue
-        h_mm = (ys.max() - ys.min()) * SIL_MM_PER_PX
-        w_mm = (xs.max() - xs.min()) * SIL_MM_PER_PX
-        if not (8 <= h_mm <= 90 and 8 <= w_mm <= 90):
-            n_size += 1
-            continue
-        # anchor by the footprint (bottom rows): it is on the plate and never
-        # occluded, unlike the centroid which shifts with shroud remnants
-        foot = xs[ys > ys.max() - int(3.0 / SIL_MM_PER_PX)]
-        dy = (SIL_GRID - 60) - ys.max()
-        dx = SIL_GRID // 2 - int(np.median(foot))
-        y2, x2 = ys + dy, xs + dx
-        ok = (y2 >= 0) & (y2 < SIL_GRID) & (x2 >= 0) & (x2 < SIL_GRID)
-        canvas = np.zeros((SIL_GRID, SIL_GRID), bool)
-        canvas[y2[ok], x2[ok]] = True
-        canvases.append(canvas)
-        # opening evidence rides the exact same resize + anchor transform
-        ev = opening_evidence(sam, cand["crop"], cand["gray"], mask,
-                              cand["s_mm"])
-        ev = cv2.resize(ev, mm_mask.shape[::-1],
-                        interpolation=cv2.INTER_LINEAR)
-        eys, exs = np.where(ev > 0.5)
-        ey2, ex2 = eys + dy, exs + dx
-        eok = (ey2 >= 0) & (ey2 < SIL_GRID) & (ex2 >= 0) & (ex2 < SIL_GRID)
-        aux = np.zeros((SIL_GRID, SIL_GRID), np.float32)
-        aux[ey2[eok], ex2[eok]] = 1.0
-        aux_canvases.append(aux)
-        vis_tiles.append(cv2.resize(vis, (300, 300)))
 
-    print(f"[12] {video_path.stem}: {len(canvases)} accepted "
-          f"({n_off} off-cluster, {n_sam} sam-rejected, {n_size} size)")
-    if len(canvases) < MIN_ACCEPTED:
-        if n_head_total >= MIN_ACCEPTED:
-            print(f"[12] {video_path.stem}: {n_head_total} toolhead-shroud "
-                  "grabs rejected — the part is occluded by the toolhead in "
-                  "nearly every late frame; likely a mid-print video (a "
-                  "larger --last-seconds may help)")
+def clean_silhouette(sil: np.ndarray) -> np.ndarray:
+    sil = cv2.morphologyEx(sil, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8),
+                           iterations=2)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(sil, connectivity=8)
+    if n <= 1:
+        return np.zeros_like(sil)
+    keep = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    sil = (labels == keep).astype(np.uint8)
+    if sil[0, 0] == 0:  # fill interior holes: flood the outside, invert
+        ff = sil.copy()
+        h, w = sil.shape
+        cv2.floodFill(ff, np.zeros((h + 2, w + 2), np.uint8), (0, 0), 1)
+        sil = sil | (ff == 0).astype(np.uint8)
+    # smooth the ragged voted outline without shifting the boundary
+    sil = (cv2.medianBlur(sil * 255, 5) > 127).astype(np.uint8)
+    return sil
+
+
+# ---------------------------------------------------------------- meshing
+
+def _runs_of_ones(row: np.ndarray):
+    idx = np.flatnonzero(row)
+    if len(idx) == 0:
+        return []
+    brk = np.where(np.diff(idx) > 1)[0]
+    starts = np.r_[idx[0], idx[brk + 1]]
+    ends = np.r_[idx[brk], idx[-1]]
+    return list(zip(starts, ends))
+
+
+def silhouette_to_volume(sil: np.ndarray) -> np.ndarray | None:
+    """Rounded/symmetric depth: every x-run in every silhouette row becomes
+    an elliptical cross-section whose depth equals the run's visible width.
+    The half-depth map is smoothed across rows so consecutive rows of
+    slightly different widths don't leave staircase ridges on the sides.
+    2-voxel zero padding keeps the marching-cubes surface closed."""
+    ys, xs = np.nonzero(sil)
+    if len(ys) == 0:
         return None
-    # consensus filter: drop frames that disagree with the median shape
-    # (occasional toolhead-shroud or mis-fit quad grabs survive per-frame
-    # checks but are a minority)
-    stack = np.stack(canvases)
-    ref = stack.mean(axis=0) > 0.5
-    iou = np.array([(c & ref).sum() / max(1, (c | ref).sum()) for c in stack])
-    keep = iou >= 0.45
-    print(f"[12] {video_path.stem}: {len(canvases)} frames accepted, "
-          f"{int(keep.sum())} in consensus")
-    if keep.sum() < MIN_ACCEPTED:
-        return None
-    # the loose consensus filter runs first so a surviving bad mask can't
-    # seed the alignment reference
-    stack, auxs = align_canvases(stack[keep], np.stack(aux_canvases)[keep])
-    votes = stack.mean(axis=0)
-    vis_tiles = [t for t, k in zip(vis_tiles, keep) if k][:8]
-    if debug_out is not None and vis_tiles:
-        rows = [np.hstack(vis_tiles[i:i + 4])
-                for i in range(0, len(vis_tiles), 4)]
-        rows = [r if r.shape[1] == rows[0].shape[1] else
-                cv2.copyMakeBorder(r, 0, 0, 0, rows[0].shape[1] - r.shape[1],
-                                   cv2.BORDER_CONSTANT) for r in rows]
-        cv2.imwrite(str(debug_out), np.vstack(rows))
+    sub = sil[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    Z, W = sub.shape
+    half = np.zeros((Z, W), np.float32)
+    for z in range(Z):
+        for x0, x1 in _runs_of_ones(sub[z]):
+            w = x1 - x0 + 1
+            a = w / 2.0
+            xc = (x0 + x1) / 2.0
+            x = np.arange(x0, x1 + 1)
+            half[z, x0:x1 + 1] = a * np.sqrt(
+                np.clip(1.0 - ((x - xc) / max(a, 1e-6)) ** 2, 0, 1))
+    half = gaussian_filter(half, sigma=1.5)
+    half[sub == 0] = 0.0
 
-    sil = (votes > VOTE_THR).astype(np.uint8) * 255
-    # close pinholes left by the vote, but keep real openings
-    sil = cv2.morphologyEx(sil, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-    contours, hier = cv2.findContours(sil, cv2.RETR_CCOMP,
-                                      cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return None
-    outer = max(range(len(contours)),
-                key=lambda i: cv2.contourArea(contours[i]))
-    filled = np.zeros_like(sil)
-    cv2.drawContours(filled, contours, outer, 255, cv2.FILLED)
-    # re-carve interior holes big enough to be part geometry (a camera-facing
-    # through-hole or the ~2mm light-through screw holes), not noise
-    min_hole = max(30.0, 0.0015 * cv2.contourArea(contours[outer]))
-    for i, h in enumerate(hier[0]):
-        if h[3] == outer and cv2.contourArea(contours[i]) >= min_hole:
-            cv2.drawContours(filled, contours, i, 0, cv2.FILLED)
-    # the vote boundary is lumpy from per-frame mask jitter — smooth it
-    filled = cv2.GaussianBlur(filled, (0, 0), 1.2)
-    sil = ((filled > 127).astype(np.uint8)) * 255
-
-    # openings: SAM-traced dark cavities recurring across frames — the bore
-    # and outlet interiors. A pixel vote blurs the rim with per-frame
-    # shift/scale residue and thresholding then shrinks it, so instead fit
-    # an ellipse per frame and take the parameter median per cluster.
-    min_px = OPEN_MIN_MM2 / SIL_MM_PER_PX ** 2
-    ells = []
-    for a in auxs:
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(
-            (a > 0.5).astype(np.uint8))
-        for i in range(1, n):
-            if stats[i, cv2.CC_STAT_AREA] < min_px:
-                continue
-            cnts, _ = cv2.findContours((lab == i).astype(np.uint8),
-                                       cv2.RETR_EXTERNAL,
-                                       cv2.CHAIN_APPROX_NONE)
-            c = max(cnts, key=cv2.contourArea)
-            if len(c) >= 5:
-                ells.append(cv2.fitEllipse(c))
-    n_ev = int(sum(a.max() > 0 for a in auxs))
-    print(f"[12] {video_path.stem}: opening evidence in {n_ev}/{len(auxs)} "
-          f"frames ({len(ells)} ellipse fits)")
-    openings = np.zeros_like(sil)
-    if ells:
-        centers = np.array([e[0] for e in ells])
-        used = np.zeros(len(ells), bool)
-        need = max(4, int(0.25 * len(auxs)))  # recurring, not a stray shadow
-        for i in range(len(ells)):
-            if used[i]:
-                continue
-            near = np.hypot(centers[:, 0] - centers[i][0],
-                            centers[:, 1] - centers[i][1]) < 40
-            group = [e for e, nr, u in zip(ells, near, used) if nr and not u]
-            used |= near
-            if len(group) < need:
-                continue
-            # frames where SAM traced only the cavity's shadow crescent fit
-            # a much smaller ellipse — they must not drag the median down
-            areas = np.array([e[1][0] * e[1][1] for e in group])
-            group = [e for e, a in zip(group, areas) if a >= 0.5 * areas.max()]
-            cx = float(np.median([e[0][0] for e in group]))
-            cy = float(np.median([e[0][1] for e in group]))
-            a1 = float(np.median([min(e[1]) for e in group]))
-            a2 = float(np.median([max(e[1]) for e in group]))
-            # angles are axial (period 180°): median on the doubled angle
-            th = np.deg2rad([e[2] for e in group]) * 2
-            ang = float(np.rad2deg(np.arctan2(np.median(np.sin(th)),
-                                              np.median(np.cos(th)))) / 2)
-            cv2.ellipse(openings, ((cx, cy), (a1, a2), ang), 255, cv2.FILLED)
-    openings &= sil
-    return sil, openings
+    D = W
+    pad = 2
+    vol = np.zeros((Z + 2 * pad, D + 2 * pad, W + 2 * pad), np.uint8)
+    yc = D // 2 + pad
+    for z, xi in zip(*np.nonzero(half > 0.3)):
+        h = int(round(half[z, xi]))
+        vol[z + pad, yc - h:yc + h + 1, xi + pad] = 1
+    return vol
 
 
-def solidify(sil: np.ndarray, openings: np.ndarray, mm_per_px: float):
-    """Filled frontal silhouette -> voxel volume with a rounded depth profile.
-
-    Each height-row gets a circular cross-section: depth extent is largest at
-    the row's horizontal center and tapers to zero at its sides (depth = row
-    width at the midline). Columns the silhouette excludes — including real
-    through-holes — stay empty through the full depth. Voted dark openings
-    are then carved out: a component that reaches the silhouette's top edge
-    is an upward-facing outlet (vertical bore), an interior one becomes a
-    pocket into the camera-facing surface. The real bore may sit well off the
-    view axis; an axis-aligned pocket is the honest 2.5D approximation.
-    """
-    ys, xs = np.where(sil > 0)
-    x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
-    crop = sil[y0:y1 + 1, x0:x1 + 1] > 0
-    step = max(1, int(round(VOXEL_MM / mm_per_px)))
-    crop = crop[::step, ::step]
-    ocrop = openings[y0:y1 + 1, x0:x1 + 1][::step, ::step] > 0
-    H, W = crop.shape
-    half_w = np.zeros(H)
-    center = np.zeros(H)
-    for i in range(H):
-        cols = np.where(crop[i])[0]
-        if len(cols):
-            half_w[i] = (cols.max() - cols.min()) / 2
-            center[i] = (cols.max() + cols.min()) / 2
-    # median over the occupied span: kills single-row mask jitter but keeps
-    # real steps (a boxcar mean melts the flange into the tube above it)
-    from scipy.ndimage import gaussian_filter, median_filter
-    k = max(1, int(round(PROFILE_SMOOTH_MM / VOXEL_MM)))
-    occ = np.where(half_w > 0)[0]
-    if k > 1 and len(occ):
-        r0, r1 = occ.min(), occ.max()
-        half_w[r0:r1 + 1] = median_filter(half_w[r0:r1 + 1], size=k,
-                                          mode="nearest")
-        center[r0:r1 + 1] = median_filter(center[r0:r1 + 1], size=k,
-                                          mode="nearest")
-    D = int(np.ceil(half_w.max())) * 2 + 5
-    vol = np.zeros((H, W, D), bool)
-    yy = np.abs(np.arange(D) - D // 2)
-    jj = np.arange(W)
-    for i in range(H):
-        if half_w[i] < 1:
-            continue
-        t = np.clip(1.0 - ((jj - center[i]) / half_w[i]) ** 2, 0.0, None)
-        depth = half_w[i] * np.sqrt(t)
-        vol[i] = crop[i][:, None] & (yy[None, :] <= depth[:, None])
-    if ocrop.any():
-        kk = np.arange(D)
-        top_row = np.where(crop.any(axis=0), crop.argmax(axis=0), H)
-        nlab, olab = cv2.connectedComponents(ocrop.astype(np.uint8))
-        for c in range(1, nlab):
-            cys, cxs = np.where(olab == c)
-            cols = np.unique(cxs)
-            near_top = np.mean([cys[cxs == j].min() <= top_row[j] + 3
-                                for j in cols])
-            if near_top >= 0.3:
-                # outlet breaking the top edge: vertical circular bore down
-                # to the component's lowest row
-                cx = float(cxs.mean())
-                r = max(1.0, (cols.max() - cols.min()) / 2)
-                dj = np.abs(jj - cx)
-                span = np.sqrt(np.clip(r ** 2 - dj ** 2, 0.0, None))
-                cyl = ((dj <= r)[:, None]
-                       & (np.abs(kk[None, :] - D // 2) <= span[:, None]))
-                vol[:cys.max() + 1] &= ~cyl[None, :, :]
-            else:
-                # interior opening (the bore): pocket carved from the
-                # camera-facing surface to CARVE_FRAC of the local depth
-                for i in np.unique(cys):
-                    if half_w[i] < 1:
-                        continue
-                    js = cxs[cys == i]
-                    t = np.clip(1.0 - ((js - center[i]) / half_w[i]) ** 2,
-                                0.0, None)
-                    d = half_w[i] * np.sqrt(t)
-                    a = np.floor(D // 2 - d).astype(int)
-                    b = np.ceil(D // 2 - d + CARVE_FRAC * 2 * d).astype(int)
-                    for j, ja, jb in zip(js, a, b):
-                        vol[i, j, max(0, ja):min(D, jb + 1)] = False
-    import trimesh
-    from skimage import measure
-    # pad so the base (which fills the last row) still closes into a surface
-    volf = gaussian_filter(np.pad(vol, 1).astype(np.float32), sigma=0.7)
-    verts, faces, _, _ = measure.marching_cubes(
-        volf, level=0.5, spacing=(VOXEL_MM,) * 3)
-    # axes: 0 = down the image (flip to +Z up), 1 = X, 2 = depth Y
-    v = np.column_stack([verts[:, 1], verts[:, 2],
-                         (H * VOXEL_MM) - verts[:, 0]])
-    mesh = trimesh.Trimesh(vertices=v, faces=faces[:, ::-1], process=True)
-    mesh.fix_normals()  # the axis remap flips handedness
-    # Taubin does not shrink, so the flange tabs and carved rims keep size
-    trimesh.smoothing.filter_taubin(mesh, lamb=0.5, nu=-0.53, iterations=10)
+def volume_to_mesh(vol: np.ndarray, step: int = 1,
+                   grid_mm: float = GRID_MM) -> trimesh.Trimesh:
+    """step > 1 builds a coarser mesh from a downsampled volume (preview)."""
+    sub = vol[::step, ::step, ::step]
+    f = gaussian_filter(sub.astype(np.float32), sigma=1.0)
+    verts, faces, _, _ = marching_cubes(f, level=0.5,
+                                        spacing=(grid_mm * step,) * 3)
+    # verts axes: (grid row = top-down height, depth, x) -> printer-style
+    # X = width, Y = depth (centered), Z = height above base
+    x = verts[:, 2] - verts[:, 2].mean()
+    y = verts[:, 1] - verts[:, 1].mean()
+    z = verts[:, 0].max() - verts[:, 0]
+    mesh = trimesh.Trimesh(vertices=np.column_stack([x, y, z]), faces=faces)
+    mesh.fix_normals()
     return mesh
 
 
-def render(mesh, out_png: Path, title: str):
+def render(mesh: trimesh.Trimesh, out_png: Path, title: str) -> None:
+    """3-view preview of the solid: grey shaded, no axes."""
+    v, f = mesh.vertices, mesh.faces
     fig = plt.figure(figsize=(13, 4.5))
-    ext = np.ptp(mesh.vertices, axis=0)
-    for i, (el, az) in enumerate([(15, -55), (10, 20), (35, -120)]):
-        ax = fig.add_subplot(1, 3, i + 1, projection="3d")
-        ax.plot_trisurf(mesh.vertices[:, 0], mesh.vertices[:, 1],
-                        mesh.faces, mesh.vertices[:, 2],
-                        color="dimgray", edgecolor="none", shade=True)
-        ax.view_init(el, az)
-        ax.set_box_aspect(ext)
+    for i, (elev, azim) in enumerate([(12, -70), (8, -90), (38, -55)], 1):
+        ax = fig.add_subplot(1, 3, i, projection="3d")
+        ax.plot_trisurf(v[:, 0], v[:, 1], f, v[:, 2],
+                        color="0.35", edgecolor="none", shade=True)
+        ax.view_init(elev=elev, azim=azim)
+        ax.set_box_aspect(tuple(mesh.extents))
         ax.set_axis_off()
-    fig.suptitle(title)
+    fig.suptitle(title, fontsize=11)
     fig.tight_layout()
-    fig.savefig(out_png, dpi=130)
+    fig.savefig(out_png, dpi=110, facecolor="white")
+    plt.close(fig)
 
 
-def process_video(video_cfg: dict, cfg: dict, last_seconds: float) -> None:
+def height_map_topdown(vol: np.ndarray, grid_mm: float = GRID_MM) -> np.ndarray:
+    """Per-(depth, x) column height in mm above the base, from the volume."""
+    flipped = vol[::-1]  # index 0 = base
+    levels = np.arange(1, flipped.shape[0] + 1, dtype=np.float32)
+    return (flipped * levels[:, None, None]).max(axis=0) * grid_mm
+
+
+# ---------------------------------------------------------------- driver
+
+def solidify_from_silhouette(sil: np.ndarray, grid_mm: float, out_dir: Path,
+                             stem: str, provenance: str) -> None:
+    """Shared tail: cleaned silhouette -> solid mesh + all output files."""
+    sil = clean_silhouette(sil.astype(np.uint8))
+    if sil.sum() < 50:
+        print(f"  {stem}: empty silhouette after cleaning — skipping")
+        return
+
+    sil_img = sil * 255
+    cv2.putText(sil_img, f"1 px = {grid_mm} mm", (6, 18),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, 128, 1, cv2.LINE_AA)
+    cv2.imwrite(str(out_dir / "solid_silhouette.png"), sil_img)
+
+    vol = silhouette_to_volume(sil)
+    if vol is None:
+        print(f"  {stem}: empty volume — skipping")
+        return
+    mesh = volume_to_mesh(vol, grid_mm=grid_mm)
+    mesh.export(out_dir / "solid_approx.ply")
+    mesh.export(out_dir / "solid_approx.obj")
+
+    hm = height_map_topdown(vol, grid_mm)
+    np.save(out_dir / "heightmap.npy", hm)
+    hm_png = (255 * hm / hm.max()).astype(np.uint8) if hm.max() > 0 else hm.astype(np.uint8)
+    cv2.imwrite(str(out_dir / "heightmap.png"), hm_png)
+
+    ext = mesh.extents
+    render(volume_to_mesh(vol, step=2, grid_mm=grid_mm),
+           out_dir / "solid_approx.png",
+           f"{stem}: approximate solid (frontal silhouette x round depth "
+           f"profile) — [{ext[0]:7.1f} {ext[1]:9.1f} {ext[2]:9.1f}] mm")
+
+    print(f"  {provenance} | extents W x D x H = "
+          f"{ext[0]:.1f} x {ext[1]:.1f} x {ext[2]:.1f} mm | "
+          f"watertight={mesh.is_watertight} | {len(mesh.faces)} faces | "
+          f"volume {mesh.volume:.0f} mm^3")
+    print(f"  wrote solid_approx.ply/.obj/.png, solid_silhouette.png, "
+          f"heightmap.png/.npy in {out_dir}")
+
+
+def load_legacy_canvases(out_dir: Path) -> np.ndarray | None:
+    """Per-frame aligned object canvases cached by the legacy pipeline
+    (bit-packed bool arrays on a 900px / 0.15 mm grid)."""
+    path = out_dir / "masks_cache.npz"
+    if not path.exists():
+        return None
+    z = np.load(path)
+    n, h, w = (int(v) for v in z["cshape"])
+    if n < MIN_CACHE_FRAMES or z["canvases"].size != n * h * w // 8:
+        return None
+    canv = np.unpackbits(z["canvases"].reshape(n, -1), axis=1)
+    canv = canv[:, :h * w].reshape(n, h, w).astype(np.uint8)
+    # drop frames whose mask area is wildly off the median (bad SAM frames)
+    cov = canv.reshape(n, -1).sum(1).astype(np.float64)
+    med = np.median(cov)
+    keep = (cov > 0.35 * med) & (cov < 2.5 * med)
+    return canv[keep] if keep.sum() >= MIN_CACHE_FRAMES else canv
+
+
+def vote_canvases(canv: np.ndarray) -> np.ndarray:
+    """Majority-vote aligned canvases with per-frame x-shift refinement."""
+    votes = np.zeros(canv.shape[1:], np.float32)
+    for n, sil in enumerate(canv):
+        votes += shift_x(sil, refine_shift(sil, votes, n)).astype(np.float32)
+    return (votes / len(canv) > VOTE_THR).astype(np.uint8)
+
+
+def process_video_offline(video_cfg: dict, cfg: dict) -> None:
+    """Rebuild the solid without touching segmentation outputs: re-vote the
+    legacy per-frame mask cache when a healthy one exists, else reuse the
+    stored silhouette PNG."""
     video_path = Path(video_cfg["path"])
     out_dir = video_output_dir(cfg, video_path)
-    seg = pd.read_parquet(out_dir / "segmentation.parquet")
-    frames = pd.read_parquet(out_dir / "frames.parquet")
-    meta = pd.read_parquet(out_dir / "video_meta.parquet").iloc[0]
-    stab = pd.read_parquet(out_dir / "stabilization.parquet"
-                           ).set_index("frame_idx")
+    stem = video_path.stem
+    print(f"[12] solidify (offline): {stem}")
 
-    got = final_silhouette(seg, frames, video_path, stab, last_seconds,
-                           float(meta.fps), cfg["printer"]["bed_size_mm"],
-                           debug_out=out_dir / "solid_debug.jpg")
-    if got is None:
-        print(f"[12] {video_path.stem}: not enough clean object views "
-              "(sharp late frames with the part visible on the plate)")
+    canv = load_legacy_canvases(out_dir)
+    if canv is not None:
+        sil = vote_canvases(canv)
+        grid_mm = LEGACY_MM_PER_PX
+        provenance = f"re-voted {len(canv)} cached frames"
+    else:
+        img = cv2.imread(str(out_dir / "solid_silhouette.png"), 0)
+        if img is None:
+            print(f"  {stem}: no masks_cache.npz and no solid_silhouette.png "
+                  "— nothing to rebuild from")
+            return
+        sil = (img > 100).astype(np.uint8)  # legacy openings are gray 128
+        grid_mm = GRID_MM if img.shape[0] == GRID_N else LEGACY_MM_PER_PX
+        provenance = "rebuilt from stored silhouette PNG"
+    solidify_from_silhouette(sil, grid_mm, out_dir, stem, provenance)
+
+
+def process_video_fresh(video_cfg: dict, cfg: dict) -> None:
+    """Sample frames straight from the video and run the trained YOLO on
+    them in memory — no pipeline outputs are read for masks or written.
+    The fix for videos whose cached masks / silhouettes are corrupt."""
+    from fe.calibrate import fit_bed_quad
+    from fe.io_video import probe, read_frame
+    from fe.segment import PrintSegmenter
+    from fe.stabilize import warp_frame
+
+    video_path = Path(video_cfg["path"])
+    out_dir = video_output_dir(cfg, video_path)
+    stem = video_path.stem
+    print(f"[12] solidify (fresh): {stem}")
+
+    info = probe(video_path)
+    stab = None
+    stab_path = out_dir / "stabilization.parquet"
+    if stab_path.exists():
+        stab = pd.read_parquet(stab_path).set_index("frame_idx")
+
+    segmenter = PrintSegmenter(cfg)
+
+    def yolo_frames(idxs):
+        recs, quads = [], []
+        for fi in idxs:
+            frame = read_frame(video_path, int(fi))
+            if frame is None:
+                continue
+            if stab is not None and fi in stab.index and bool(stab.loc[fi, "ok"]):
+                s = stab.loc[fi]
+                frame = warp_frame(frame, np.array(
+                    [[s.m0, s.m1, s.m2], [s.m3, s.m4, s.m5]]))
+            segmenter.reset_tracking()  # sampled frames are far apart in time
+            dets = segmenter(frame)
+            bed = dets.get("bed")
+            if bed is not None and bed["mask"] is not None:
+                quads.append(fit_bed_quad(bed["mask"]))
+            obj = dets.get("printed_object")
+            if obj is None or obj["mask"] is None:
+                continue
+            ys, xs = np.nonzero(obj["mask"])
+            if len(ys) < MIN_MASK_PX:
+                continue
+            recs.append({
+                "frame_idx": int(fi), "ys": ys, "xs": xs,
+                "box": obj["box_xyxy"], "conf": obj["conf"],
+                "toolhead": dets.get("toolhead"),
+                "nozzle": dets.get("nozzle_tip"),
+            })
+        return recs, quads
+
+    pass1 = np.linspace(0, info.n_frames - 1, FRESH_SAMPLES).astype(int)
+    recs, quads = yolo_frames(pass1)
+    print(f"  sampled {FRESH_SAMPLES} frames -> {len(recs)} with object, "
+          f"{len(quads)} bed quads")
+
+    scale_fn = fit_scale_from_quads(quads, cfg["printer"]["bed_size_mm"])
+    if scale_fn is None:
+        print(f"  {stem}: not enough bed quads for a scale model — skipping")
         return
-    sil, openings = got
-    out = sil.copy()
-    out[openings > 0] = 128  # openings burned in as gray for inspection
-    cv2.imwrite(str(out_dir / "solid_silhouette.png"), out)
-    mesh = solidify(sil, openings, SIL_MM_PER_PX)
-    mesh.export(str(out_dir / "solid_approx.ply"))
-    mesh.export(str(out_dir / "solid_approx.obj"))
-    render(mesh, out_dir / "solid_approx.png",
-           f"{video_path.stem}: approximate solid "
-           f"(frontal silhouette x round depth profile) — "
-           f"{np.ptp(mesh.vertices, axis=0).round(1)} mm")
-    print(f"[12] {video_path.stem}: {len(mesh.faces)} faces, extents "
-          f"{np.ptp(mesh.vertices, axis=0).round(1)} mm -> "
-          f"{out_dir/'solid_approx.ply'} (+ .obj, preview .png, "
-          "silhouette .png, debug .jpg)")
+
+    def filter_recs(recs):
+        cands = []
+        for r in recs:
+            obj_box = r["box"]
+            occluded = False
+            for other in ("toolhead", "nozzle"):
+                d = r[other]
+                if d is not None and box_overlap_frac(
+                        obj_box, d["box_xyxy"]) > OCCL_MAX_FRAC:
+                    occluded = True
+            s = scale_fn(float(obj_box[3]))
+            if occluded or s is None or s <= 0:
+                continue
+            r["s_mm"] = s
+            r["h_mm"] = (obj_box[3] - obj_box[1]) * s
+            cands.append(r)
+        for conf_min in (CONF_MIN, FRESH_CONF_RELAX):
+            kept = [r for r in cands if r["conf"] >= conf_min]
+            if len(kept) >= MIN_FRAMES:
+                break
+        if len(kept) >= MIN_FRAMES:
+            h95 = np.percentile([r["h_mm"] for r in kept], 95)
+            plateau = [r for r in kept if r["h_mm"] >= HEIGHT_PLATEAU * h95]
+            if len(plateau) >= MIN_FRAMES:
+                kept = plateau
+        return kept
+
+    kept = filter_recs(recs)
+    print(f"  {len(kept)} frames after occlusion/conf/plateau filters")
+    if len(kept) < MIN_FRAMES:
+        print(f"  {stem}: fewer than {MIN_FRAMES} usable frames — skipping")
+        return
+
+    if len(kept) < 30:  # densify: resample inside the plateau's time window
+        f_lo = min(r["frame_idx"] for r in kept)
+        f_hi = max(r["frame_idx"] for r in kept)
+        span = max(f_hi - f_lo, int(0.05 * info.n_frames))
+        dense = np.linspace(max(0, f_lo - span // 4),
+                            min(info.n_frames - 1, f_hi + span // 4),
+                            FRESH_SAMPLES // 2).astype(int)
+        dense = np.setdiff1d(dense, pass1)
+        recs2, quads2 = yolo_frames(dense)
+        sf2 = fit_scale_from_quads(quads + quads2,
+                                   cfg["printer"]["bed_size_mm"])
+        if sf2 is not None:
+            scale_fn = sf2
+        kept = filter_recs(recs + recs2)
+        print(f"  densified plateau window [{f_lo}..{f_hi}] "
+              f"-> {len(kept)} frames")
+
+    votes = np.zeros((GRID_N, GRID_N), np.float32)
+    n = 0
+    for r in kept:
+        sil = frame_silhouette(r["ys"], r["xs"], r["s_mm"])
+        if sil is None:
+            continue
+        votes += shift_x(sil, refine_shift(sil, votes, n)).astype(np.float32)
+        n += 1
+    if n < MIN_FRAMES:
+        print(f"  {stem}: only {n} silhouettes accumulated — skipping")
+        return
+    sil = (votes / n > VOTE_THR).astype(np.uint8)
+    solidify_from_silhouette(sil, GRID_MM, out_dir, stem,
+                             f"fresh YOLO on {n} frames")
+
+
+def process_video(video_cfg: dict, cfg: dict) -> None:
+    video_path = Path(video_cfg["path"])
+    out_dir = video_output_dir(cfg, video_path)
+    stem = video_path.stem
+    print(f"[12] solidify: {stem}")
+
+    seg, meta = load_stage_outputs(out_dir)
+    verify_class_sanity(seg)
+    frame_w, frame_h = int(meta.width), int(meta.height)
+    bed_size_mm = cfg["printer"]["bed_size_mm"]
+
+    scale_model = fit_scale_model(seg, bed_size_mm)
+    if scale_model is None:
+        print("  no usable bed quads for a global scale model; "
+              "relying on per-frame quads only")
+
+    used = select_frames(seg, bed_size_mm, scale_model)
+    n_obj = int(seg["printed_object_conf"].notna().sum())
+    print(f"  frames: {n_obj} with object -> {len(used)} selected")
+    if len(used) < MIN_FRAMES:
+        print(f"  {stem}: fewer than {MIN_FRAMES} usable frames — skipping")
+        return
+
+    sil, n_used = accumulate(used, out_dir / "masks", frame_w, frame_h)
+    if sil is None:
+        print(f"  {stem}: only {n_used} silhouettes accumulated — skipping")
+        return
+    solidify_from_silhouette(sil, GRID_MM, out_dir, stem,
+                             f"used {n_used} frames")
+
+
+def select_videos(cfg: dict, video_arg: str | None) -> list[dict]:
+    """Exact stem match first — plain substring makes "2pm_video" also hit
+    "3.42pm_video"."""
+    vids = cfg["videos"]
+    if not video_arg:
+        return vids
+    exact = [v for v in vids if Path(v["path"]).stem == video_arg]
+    return exact or [v for v in vids if video_arg in v["path"]]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=None)
     ap.add_argument("--video", default=None)
-    ap.add_argument("--last-seconds", type=float, default=45)
+    ap.add_argument("--offline", action="store_true",
+                    help="rebuild from cached canvases / stored silhouette "
+                         "PNG instead of segmentation outputs")
+    ap.add_argument("--fresh", action="store_true",
+                    help="sample frames from the video and run YOLO on them "
+                         "in memory (no pipeline outputs read or written)")
     args = ap.parse_args()
     cfg = load_config(args.config)
-    for video_cfg in cfg["videos"]:
-        if args.video and args.video not in video_cfg["path"]:
-            continue
-        process_video(video_cfg, cfg, args.last_seconds)
+    run = (process_video_fresh if args.fresh
+           else process_video_offline if args.offline
+           else process_video)
+    for video_cfg in select_videos(cfg, args.video):
+        try:
+            run(video_cfg, cfg)
+        except (RuntimeError, FileNotFoundError) as e:
+            print(f"  skipped {Path(video_cfg['path']).stem}: {e}")
 
 
 if __name__ == "__main__":
