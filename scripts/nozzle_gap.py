@@ -106,8 +106,10 @@ def process_video(video_cfg: dict, cfg: dict) -> None:
     df["gap_mm_smooth"] = df["gap_mm"].rolling(9, center=True, min_periods=3).median()
     df.to_parquet(out_dir / "nozzle_gap.parquet")
 
+    # Gap events are reported as defects by stage 13 (defect_report.py),
+    # which timestamps them and puts them next to every other defect; this
+    # stage only needs to produce the per-frame signal and a quick-look plot.
     events = find_events(df, ncfg["event_gap_mm"], ncfg["event_min_frames"])
-    events.to_csv(out_dir / "nozzle_gap_events.csv", index=False)
 
     fig, ax = plt.subplots(figsize=(14, 4))
     m = df["measuring"]
@@ -121,7 +123,7 @@ def process_video(video_cfg: dict, cfg: dict) -> None:
     fig.savefig(out_dir / "nozzle_gap.png", dpi=130)
 
     print(f"[07] {video_path.stem}: measured in {m.mean()*100:.0f}% of frames, "
-          f"{len(events)} events -> {out_dir/'nozzle_gap_events.csv'}")
+          f"{len(events)} gap excursions -> {out_dir/'nozzle_gap.png'}")
 
 def main():
     ap = argparse.ArgumentParser()

@@ -1,7 +1,9 @@
-import json 
+import json
 from pathlib import Path
-import cv2 
+import cv2
 import numpy as np
+
+MIN_QUAD_SAMPLES = 10   # fewest pooled edge samples for a trustworthy scale model
 
 
 def homography_from_corners(corners_px: np.ndarray, bed_size_mm: float) -> np.ndarray:
@@ -99,6 +101,69 @@ class FrameScale:
             return None
         pts = pts_px.reshape(-1, 1, 2).astype(np.float64)
         return cv2.perspectiveTransform(pts, H).reshape(-1, 2)
+
+
+QUAD_COLS = [f"bed_q{i}{a}" for i in range(4) for a in "xy"]
+
+
+def quad_from_row(r) -> np.ndarray | None:
+    """Rebuild the bed quad (FL, FR, BR, BL) from a segmentation.parquet row."""
+    try:
+        q = np.array([[r[f"bed_q{i}x"], r[f"bed_q{i}y"]] for i in range(4)],
+                     np.float64)
+    except KeyError:
+        return None
+    return None if np.isnan(q).any() else q
+
+
+def fit_scale_from_quads(quads: list, bed_size_mm: float):
+    """Robust global mm_per_px(image_row) from many pooled bed quads.
+
+    Why this exists: a *single* frame's bed quad is often a half-bed fit when
+    the toolhead or the growing object hides part of the plate, which inflates
+    mm/px by ~2x. Pooling every frame's quad and fitting one line fixes that.
+
+    On a ground plane, px-per-mm (= 1/scale) is linear in the image row, so
+    that is what gets fitted, with three rounds of MAD outlier rejection.
+    Returns a callable ``scale(y_px) -> mm_per_px``, or None if there is not
+    enough evidence.
+    """
+    fs = FrameScale(bed_size_mm)
+    ys, ss = [], []
+    for quad in quads:
+        if quad is None or not fs.update(quad):
+            continue
+        d = mm_per_px_at(quad, bed_size_mm)
+        ys += [d["front_edge_y_px"], d["back_edge_y_px"]]
+        ss += [d["mm_per_px_front"], d["mm_per_px_back"]]
+    if len(ss) < MIN_QUAD_SAMPLES:
+        return None
+
+    y = np.array(ys)
+    u = 1.0 / np.array(ss)          # px per mm, linear in y on a ground plane
+    keep = np.ones(len(y), bool)
+    coef = np.polyfit(y, u, 1)
+    for _ in range(3):
+        resid = np.abs(u - np.polyval(coef, y))
+        mad = np.median(resid[keep]) + 1e-9
+        keep = resid <= 3.0 * 1.4826 * mad
+        if keep.sum() < 2:
+            break
+        coef = np.polyfit(y[keep], u[keep], 1)
+
+    def scale_fn(y_px: float) -> float | None:
+        upx = np.polyval(coef, y_px)
+        return float(1.0 / upx) if upx > 1e-6 else None
+
+    return scale_fn
+
+
+def fit_scale_model(seg, bed_size_mm: float):
+    """Global mm_per_px(row) from every bed quad in a segmentation.parquet."""
+    if not all(c in seg.columns for c in QUAD_COLS):
+        return None
+    quads = [quad_from_row(r) for _, r in seg.dropna(subset=QUAD_COLS).iterrows()]
+    return fit_scale_from_quads(quads, bed_size_mm)
 
 
 class Calibration:

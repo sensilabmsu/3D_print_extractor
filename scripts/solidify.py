@@ -33,9 +33,9 @@ from skimage.measure import marching_cubes
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from fe.calibrate import FrameScale, mm_per_px_at
+from fe.calibrate import (FrameScale, fit_scale_from_quads, fit_scale_model,
+                          quad_from_row)
 from fe.config import load_config, video_output_dir
-from fe.layers import quad_from_row
 
 MASK_PAD = 10          # must equal pad in fe/segment.py:save_object_mask
 GRID_MM = 0.2          # metric grid pitch = layer height
@@ -49,13 +49,10 @@ MIN_FRAMES = 8
 MAX_FRAMES = 150
 VOTE_THR = 0.5
 ALIGN_MAX_PX = 10      # +-2 mm x-shift refinement on the grid
-MIN_QUAD_SAMPLES = 10
 LEGACY_MM_PER_PX = 0.15  # grid pitch of legacy masks_cache.npz / 900px PNGs
 MIN_CACHE_FRAMES = 8
 FRESH_SAMPLES = 140    # frames sampled from the video in --fresh mode
 FRESH_CONF_RELAX = 0.35  # fallback conf when too few frames pass CONF_MIN
-
-QUAD_COLS = [f"bed_q{i}{a}" for i in range(4) for a in "xy"]
 
 
 # ---------------------------------------------------------------- loading
@@ -97,49 +94,8 @@ def verify_class_sanity(seg: pd.DataFrame) -> None:
 
 
 # ---------------------------------------------------------------- scale
-
-def fit_scale_from_quads(quads: list[np.ndarray], bed_size_mm: float):
-    """Robust global mm_per_px(y) from pooled trusted bed quads. For a
-    ground plane 1/(mm/px) is linear in the image row, so fit that with MAD
-    outlier rejection."""
-    fs = FrameScale(bed_size_mm)
-    ys, ss = [], []
-    for quad in quads:
-        if quad is None or not fs.update(quad):
-            continue
-        d = mm_per_px_at(quad, bed_size_mm)
-        ys += [d["front_edge_y_px"], d["back_edge_y_px"]]
-        ss += [d["mm_per_px_front"], d["mm_per_px_back"]]
-    if len(ss) < MIN_QUAD_SAMPLES:
-        return None
-
-    y = np.array(ys)
-    u = 1.0 / np.array(ss)  # px per mm, linear in y on a ground plane
-    keep = np.ones(len(y), bool)
-    coef = np.polyfit(y, u, 1)
-    for _ in range(3):
-        resid = np.abs(u - np.polyval(coef, y))
-        mad = np.median(resid[keep]) + 1e-9
-        keep = resid <= 3.0 * 1.4826 * mad
-        if keep.sum() < 2:
-            break
-        coef = np.polyfit(y[keep], u[keep], 1)
-
-    def scale_fn(y_px: float) -> float | None:
-        upx = np.polyval(coef, y_px)
-        return float(1.0 / upx) if upx > 1e-6 else None
-
-    return scale_fn
-
-
-def fit_scale_model(seg: pd.DataFrame, bed_size_mm: float):
-    """Global mm_per_px(y) from every bed quad stored in the parquet."""
-    if not all(c in seg.columns for c in QUAD_COLS):
-        return None
-    quads = [quad_from_row(r)
-             for _, r in seg.dropna(subset=QUAD_COLS).iterrows()]
-    return fit_scale_from_quads(quads, bed_size_mm)
-
+# fit_scale_from_quads / fit_scale_model now live in fe.calibrate so that the
+# layers and defect stages use the same scale model as this one.
 
 def scale_for_row(row, fs: FrameScale, scale_model) -> float | None:
     """mm/px at the object's base row. The pooled global model wins: the bed

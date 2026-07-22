@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from fe.calibrate import Calibration, FrameScale
+from fe.calibrate import Calibration, FrameScale, fit_scale_model
 from fe.config import load_config, video_output_dir
 from fe.layers import detect_layer_steps, height_series
 
@@ -27,7 +27,13 @@ def process_video(video_cfg: dict, cfg: dict) -> None:
     seg = seg.merge(frames[["frame_idx", "t_video_s", "is_blurry"]], on="frame_idx")
     seg = seg[~seg.is_blurry]
 
-    heights = height_series(seg, out_dir / "masks", scale)
+    # pooled global mm/px(row) beats per-frame quads, which are often half-bed
+    # fits when the plate is occluded (~2x scale inflation)
+    scale_model = fit_scale_model(seg, cfg["printer"]["bed_size_mm"])
+    print(f"[08] {video_path.stem}: scale source = "
+          f"{'pooled bed quads (global)' if scale_model else 'per-frame quads'}")
+
+    heights = height_series(seg, out_dir / "masks", scale, scale_model)
     if heights.empty:
         print(f"[08] {video_path.stem}: no object masks — run 05_run_seg first")
         return
