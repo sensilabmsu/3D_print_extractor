@@ -1,67 +1,40 @@
-"""Turning continuous per-frame signals into named defects with timestamps.
-
-Every measurement stage in this project emits a *signal* — a number per frame.
-A signal is not a defect. "Roughness was 4.2 px at frame 8130" is not something
-anyone can act on; "the top surface went rough for 6 seconds starting at
-20:57:03, while the truck was on washboard" is.
-
-This module does that conversion, in three steps:
-
-  1. **Normalize.** Some signals have a physical threshold (a 0.5 mm layer
-     shift is a layer shift on any printer). Others — stringing, roughness —
-     only have meaning relative to how this particular print usually looks, so
-     they are converted to a robust z-score (median/MAD, which outliers cannot
-     drag around the way mean/std can).
-  2. **Threshold with hysteresis and a minimum duration.** A signal that
-     crosses once for one frame is noise. An event must cross the threshold,
-     stay above 70% of it, and last a minimum time. Nearby events merge.
-  3. **Rank.** Severity is how far past its threshold the event's peak got,
-     bucketed into minor / major / critical.
-
-The catalogue below is the list of defects the system knows about. Adding a
-new one is a matter of appending a DefectSpec and making sure the signal it
-names exists in the per-frame table — no other code changes.
-"""
 
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 
-HYSTERESIS = 0.70        # an open event stays open down to 70% of threshold
-MIN_LAYER_FRAMES = 20    # fewest frames for a per-layer median to be trusted
-ACHIEVED_WINDOW = 151    # trailing frames the "achieved height" is drawn from
-ACHIEVED_MIN = 30        # fewest frames before an achieved height is claimed
-SUPPORT_WINDOW = 41      # neighbourhood used to judge tracking stability
-SUPPORT_MIN = 0.50       # at least half the neighbourhood must track too
-LOCAL_WINDOW = 601       # frames (~60 s) a relative signal is judged against
+HYSTERESIS = 0.70       
+MIN_LAYER_FRAMES = 20    
+ACHIEVED_WINDOW = 151    
+ACHIEVED_MIN = 30       
+SUPPORT_WINDOW = 41      
+SUPPORT_MIN = 0.50       
+LOCAL_WINDOW = 601      
 MINOR, MAJOR, CRITICAL = "minor", "major", "critical"
 
 
 @dataclass(frozen=True)
 class DefectSpec:
     """One kind of print defect and how to recognise it in a signal."""
-    key: str                 # machine name, e.g. "layer_shift"
-    label: str               # human name, e.g. "Layer shift"
-    signal: str              # column in the per-frame signal table
-    threshold: float         # exceedance level (see threshold_kind)
-    threshold_kind: str      # "absolute" (physical units) or "relative" (robust z)
-    units: str               # units of the raw signal
-    direction: str           # "high" | "low" | "abs" — which way is bad
-    min_duration_s: float    # shorter excursions are noise
-    merge_gap_s: float       # events closer than this are one event
-    means: str               # what it means, in one line
-    cause: str               # the usual physical cause
+    key: str                 
+    label: str              
+    signal: str              
+    threshold: float        
+    threshold_kind: str      
+    units: str             
+    direction: str          
+    min_duration_s: float    
+    merge_gap_s: float       
+    means: str               
+    cause: str              
 
 
-# Order matters only for presentation: worst-consequence defects first.
 CATALOG: tuple[DefectSpec, ...] = (
     DefectSpec(
         key="height_collapse", label="Height collapse",
         signal="height_drop_mm", threshold=0.6, threshold_kind="absolute",
-        # A real collapse never recovers: the part is off the bed and stays
-        # off. A dip that comes back is the mask briefly losing the object's
-        # top, so the minimum duration here is long on purpose.
+
         units="mm", direction="high", min_duration_s=10.0, merge_gap_s=5.0,
         means="The object suddenly got shorter than it had already been.",
         cause="The part detached from the bed or was knocked over — the "
@@ -134,13 +107,8 @@ CATALOG: tuple[DefectSpec, ...] = (
 CATALOG_BY_KEY = {d.key: d for d in CATALOG}
 
 
-# ------------------------------------------------------------------ signals
 
 def robust_z(v: pd.Series) -> pd.Series:
-    """Median/MAD z-score: how unusual each value is for this print.
-
-    Mean/std would be dragged around by the very outliers being looked for.
-    """
     v = pd.to_numeric(v, errors="coerce")
     med = v.median()
     mad = (v - med).abs().median()
@@ -153,17 +121,6 @@ def robust_z(v: pd.Series) -> pd.Series:
 
 
 def local_robust_z(v: pd.Series, window: int = LOCAL_WINDOW) -> pd.Series:
-    """Robust z against a *local* baseline rather than the whole video.
-
-    Several signals drift slowly for reasons that are not defects: the object
-    grows, so the band the stringing metric looks at sweeps upward across a
-    changing outdoor background; light and contrast change as the truck turns.
-    A global z-score turns that slow drift into a cluster of "defects" at
-    whichever end of the video happens to sit highest.
-
-    Comparing each frame with the minute of print around it removes the drift
-    and leaves what actually matters: this moment being unlike its neighbours.
-    """
     v = pd.to_numeric(v, errors="coerce")
     roll = v.rolling(window, center=True, min_periods=max(20, window // 10))
     med = roll.median()
@@ -188,11 +145,6 @@ def exceedance(values: pd.Series, direction: str) -> pd.Series:
 
 
 def within_group_z(values: pd.Series, groups: pd.Series) -> pd.Series:
-    """Robust z computed inside each group (used for per-layer comparisons).
-
-    A layer's cross-section legitimately differs from the layer below, so
-    "unusually large" only means anything relative to the same layer.
-    """
     out = pd.Series(np.nan, index=values.index, dtype=float)
     for _, idx in groups.dropna().groupby(groups.dropna()).groups.items():
         vals = values.loc[idx].dropna()
@@ -203,15 +155,6 @@ def within_group_z(values: pd.Series, groups: pd.Series) -> pd.Series:
 
 
 def gate_quality(df: pd.DataFrame, conf_min: float = 0.50) -> pd.Series:
-    """Frames where the object was actually tracked, and so can be judged.
-
-    The segmenter occasionally locks onto something else in the frame: the
-    object's base centroid jumps hundreds of pixels and its apparent width
-    doubles. Measuring "defects" on those frames invents them. The object is
-    physically bolted in place and its width barely changes, so anything far
-    from the video's own median on either count is a tracking failure, not a
-    print defect.
-    """
     ok = pd.Series(True, index=df.index)
 
     if "is_blurry" in df.columns:
@@ -234,33 +177,19 @@ def gate_quality(df: pd.DataFrame, conf_min: float = 0.50) -> pd.Series:
 
     ok = ok.fillna(False)
 
-    # Local support: an isolated good frame inside a stretch where the
-    # segmenter kept losing the object is not good evidence. Those lone frames
-    # are typically partial masks — the object measures short and narrow — and
-    # they are exactly what fakes an "under-extrusion" event.
+
     support = ok.rolling(SUPPORT_WINDOW, center=True, min_periods=3).mean()
     return ok & (support >= SUPPORT_MIN)
 
 
 def derive_signals(sig: pd.DataFrame, layer_height_mm: float,
                    smooth_frames: int = 51) -> pd.DataFrame:
-    """Add the derived columns the catalogue references.
 
-    Inputs it expects (missing ones simply yield missing defects):
-      height_mm, width_mm, centroid_x_px, mm_per_px, area_px, layer_idx
-
-    Everything is computed on quality-gated frames only; rejected frames keep
-    NaN so that gaps in the data stay visible as gaps rather than becoming
-    fake events.
-    """
     df = sig.sort_values("t_video_s").reset_index(drop=True).copy()
     df["valid"] = gate_quality(df)
     g = df["valid"]
 
-    # One constant scale for all differences. Using each frame's own
-    # mm_per_px here would be wrong: it varies slightly as the object grows,
-    # and multiplying an absolute pixel coordinate by a varying scale
-    # manufactures millimetres of drift out of a stationary object.
+
     s0 = float(df.loc[g, "mm_per_px"].median()) if "mm_per_px" in df else np.nan
 
     # --- height: collapse below the height already achieved, and growth stalls
@@ -269,12 +198,7 @@ def derive_signals(sig: pd.DataFrame, layer_height_mm: float,
                                              min_periods=5).median()
         df["height_smooth_mm"] = h
 
-        # "Achieved height" must be a height the print actually *held*. A plain
-        # cummax is set by the single tallest frame ever measured, so one bad
-        # mask permanently inflates it and every later frame looks like a
-        # collapse (and like a stall, because nothing beats the spike again).
-        # Taking a trailing upper quartile first means a value has to persist
-        # over a quarter of the window before it counts as achieved.
+
         achieved = h.rolling(ACHIEVED_WINDOW, min_periods=ACHIEVED_MIN).quantile(
             0.75).cummax()
         df["height_achieved_mm"] = achieved
@@ -286,9 +210,7 @@ def derive_signals(sig: pd.DataFrame, layer_height_mm: float,
         df["stall_s"] = (t - last_growth).clip(lower=0)
         df.loc[last_growth.isna(), "stall_s"] = np.nan   # before first growth
 
-    # --- layer shift: sideways step of the base between consecutive layers.
-    # Measured per layer, not per frame: a layer shift is by definition a
-    # persistent offset, and a per-layer median averages away frame jitter.
+
     if {"centroid_x_px", "layer_idx"}.issubset(df.columns) and np.isfinite(s0):
         df["x_mm"] = df["centroid_x_px"] * s0
         by_layer = df.loc[g].groupby("layer_idx")["x_mm"]
@@ -298,25 +220,15 @@ def derive_signals(sig: pd.DataFrame, layer_height_mm: float,
         df["layer_step_mm"] = df["layer_idx"].map(step)
         df.loc[~g, "layer_step_mm"] = np.nan
 
-    # --- extrusion: how completely the object fills its own silhouette box.
-    #
-    # Raw mask area cannot be used here. The segmenter routinely returns a
-    # mask that is uniformly a few percent small, which shrinks height, width
-    # and area together and looks exactly like under-extrusion. The fill ratio
-    # area / (height x width) is invariant to that uniform scaling, so it
-    # responds to genuine shape changes (a blob, a notch of missing material)
-    # and ignores the mask simply being drawn tight. It cuts this video's
-    # anomaly rate from 3.0% of frames to 0.2%.
+
     if {"area_px", "layer_idx"}.issubset(df.columns) and np.isfinite(s0):
         df["area_mm2"] = (df["area_px"] * s0 ** 2).where(g)
         if {"height_mm", "width_mm"}.issubset(df.columns):
             box = df["height_mm"] * df["width_mm"]
             df["fill_ratio"] = (df["area_mm2"] / box.where(box > 0)).where(g)
-            # kept for inspection only — the detector normalizes fill_ratio
-            # itself against a local baseline (see detect / local_robust_z)
+ 
             df["fill_z"] = within_group_z(df["fill_ratio"], df["layer_idx"])
 
-    # blank the raw pixel signals on rejected frames too
     for col in ("roughness_px", "wobble_px", "stringing", "gap_mm"):
         if col in df.columns:
             df.loc[~g, col] = np.nan
@@ -324,7 +236,6 @@ def derive_signals(sig: pd.DataFrame, layer_height_mm: float,
     return df
 
 
-# --------------------------------------------------------- noise-aware limits
 
 def noise_floor(df: pd.DataFrame, spec: DefectSpec) -> float:
     """How large an excursion this video's measurement noise alone produces.
@@ -338,8 +249,7 @@ def noise_floor(df: pd.DataFrame, spec: DefectSpec) -> float:
     v = pd.to_numeric(df[spec.signal], errors="coerce").dropna()
     if len(v) < 20:
         return 0.0
-    # "typical value plus 3 robust sigma" — the level this signal reaches on a
-    # video where nothing is wrong, driven purely by measurement scatter
+
     med = v.median()
     sigma = 1.4826 * (v - med).abs().median()
     return float(med + 3.0 * sigma)
@@ -348,13 +258,7 @@ def noise_floor(df: pd.DataFrame, spec: DefectSpec) -> float:
 def adaptive_thresholds(df: pd.DataFrame, cfg: dict,
                         catalog: tuple[DefectSpec, ...] = CATALOG,
                         ) -> tuple[dict, dict]:
-    """Thresholds that respect both config intent and measurement reality.
 
-    Returns ``(thresholds, notes)``. A configured threshold is honoured unless
-    it sits below what this video's noise can produce, in which case it is
-    raised and the reason recorded — reporting a defect the data cannot
-    resolve is worse than reporting none.
-    """
     dcfg = cfg.get("defects", {})
     ncfg = cfg.get("nozzle_gap", {})
     configured = {
@@ -376,7 +280,6 @@ def adaptive_thresholds(df: pd.DataFrame, cfg: dict,
         else:
             thresholds[spec.key] = float(want)
 
-    # print stalls only mean something relative to how long a layer takes here
     if "layer_idx" in df.columns and "t_video_s" in df.columns:
         per_layer_t = df.dropna(subset=["layer_idx"]).groupby(
             "layer_idx")["t_video_s"].min().sort_index()
@@ -391,7 +294,6 @@ def adaptive_thresholds(df: pd.DataFrame, cfg: dict,
     return thresholds, notes
 
 
-# ------------------------------------------------------------------ events
 
 def _raw_events(t_s: np.ndarray, exc: np.ndarray, threshold: float,
                 min_duration_s: float, merge_gap_s: float) -> list[dict]:
@@ -435,7 +337,6 @@ def _raw_events(t_s: np.ndarray, exc: np.ndarray, threshold: float,
 
 
 def severity_of(ratio: float) -> str:
-    """How far past threshold the peak got, as a three-level judgement."""
     if ratio >= 2.5:
         return CRITICAL
     if ratio >= 1.5:
@@ -444,12 +345,7 @@ def severity_of(ratio: float) -> str:
 
 
 def exceedance_series(sig: pd.DataFrame, spec: DefectSpec) -> pd.Series | None:
-    """The exact quantity the detector compares against the threshold.
 
-    Factored out so the report can plot the evidence behind every decision on
-    the same axis as the threshold line, rather than a different quantity that
-    merely looks related.
-    """
     if spec.signal not in sig.columns:
         return None
     values = pd.to_numeric(sig[spec.signal], errors="coerce")
@@ -514,11 +410,7 @@ def detect_all(sig: pd.DataFrame, overrides: dict | None = None,
 
 
 def coverage(sig: pd.DataFrame, spec: DefectSpec) -> float:
-    """Fraction of frames where this defect could actually be judged.
 
-    A defect with no events and 5% coverage was not *absent* — it was mostly
-    unmeasurable, and the report has to say so rather than imply a clean print.
-    """
     if spec.signal not in sig.columns or len(sig) == 0:
         return 0.0
     return float(pd.to_numeric(sig[spec.signal], errors="coerce").notna().mean())

@@ -1,41 +1,3 @@
-"""Layer-by-layer shape of the printed part, measured from every frame.
-
-The idea
---------
-A 3D print reveals itself over time. A layer at height z is printed once, but
-it stays visible in **every later frame**, so the object's width at that height
-can be measured hundreds or thousands of times and the noise averaged away.
-That is what this module does: it pools the silhouette across all usable
-frames and produces a width profile W(z) with real error bars, one sample per
-layer.
-
-The honest limit
-----------------
-The camera is fixed and sits about 11.5 degrees above the bed plane. A single
-viewpoint gives the object's **width** at each height and nothing about its
-**depth** (its front-to-back extent), because no frame ever sees the part from
-the side or above. The bed slings the part toward and away from the camera,
-but that is a pure translation along the viewing direction and reveals no new
-shape.
-
-So depth is modelled, not measured, and the model is an explicit choice:
-
-  ``planar``       constant depth — correct for a part that lies in the image
-                   plane, such as a pipe elbow whose bend sweeps sideways.
-                   The diameter is measured from the top of the part, where
-                   the cross-section is a single tube.
-  ``axisymmetric`` depth = width at every height — correct for a body of
-                   revolution (a cylinder, a cone, a vase).
-  a number         depth in mm, if you know it.
-
-The two models can differ by a factor of two in volume, so the reconstruction
-reports the number under each rather than hiding the assumption. Everything
-that is genuinely measured — W(z), the heights, the outline — is identical
-either way.
-
-Voids are invisible too: a silhouette cannot see a bore, so the volume computed
-here is the **solid hull**, not the volume of plastic used.
-"""
 
 from dataclasses import dataclass
 
@@ -75,12 +37,6 @@ class Profile:
 
 def _frame_silhouette(crop: np.ndarray, mm_per_px: float, nz: int, nx: int,
                       grid_mm: float) -> np.ndarray | None:
-    """One mask crop resampled onto the shared metric grid.
-
-    Anchored at the base centre: the object grows upward, so its base is the
-    one landmark that does not move, which makes it the right origin for
-    stacking thousands of frames on top of each other.
-    """
     ys, xs = np.nonzero(crop > 127)
     if len(ys) < 20:
         return None
@@ -107,14 +63,7 @@ def _row_width(row: np.ndarray, grid_mm: float) -> float:
 
 def build_profile(frames: pd.DataFrame, masks_dir, grid_mm: float = GRID_MM,
                   progress=None) -> Profile | None:
-    """Pool every usable frame into one width-per-height profile.
 
-    ``frames`` needs columns: object_mask_file, mm_per_px.
-
-    The vote at each height only counts frames that had **already printed that
-    height**. Averaging over all frames instead would drag the top of the
-    object toward "empty", because most frames were recorded before it existed.
-    """
     nz = int(HEIGHT_MM / grid_mm)
     nx = int(CANVAS_MM / grid_mm)
     votes = np.zeros((nz, nx), np.float32)
@@ -180,7 +129,6 @@ def build_profile(frames: pd.DataFrame, masks_dir, grid_mm: float = GRID_MM,
 
 
 def _clean(sil: np.ndarray) -> np.ndarray:
-    """Largest connected blob, holes filled, outline smoothed."""
     sil = cv2.morphologyEx(sil, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8),
                            iterations=2)
     n, labels, stats, _ = cv2.connectedComponentsWithStats(sil, connectivity=8)
@@ -195,16 +143,9 @@ def _clean(sil: np.ndarray) -> np.ndarray:
     return (cv2.medianBlur(sil * 255, 5) > 127).astype(np.uint8)
 
 
-# ------------------------------------------------------------------ depth
 
 def tube_diameter(profile: Profile, band_mm: float = TOP_TUBE_MM) -> float:
-    """Diameter measured at the top of the part.
 
-    At the very top only one tube is present, so its silhouette width there is
-    its true diameter — the one depth measurement a single view can honestly
-    make. Below that the silhouette may span a bend or two arms and is wider
-    than the tube itself.
-    """
     z, w = profile.z_mm, profile.width_mm
     ok = profile.n_frames >= MIN_FRAMES_PER_Z
     if not ok.any():
@@ -226,8 +167,6 @@ def depth_for(profile: Profile, model: str = "planar") -> np.ndarray:
         raise ValueError(f"unknown depth model: {model!r}")
 
 
-# ------------------------------------------------------------------ geometry
-
 def _runs(row: np.ndarray) -> list[tuple[int, int]]:
     idx = np.flatnonzero(row)
     if len(idx) == 0:
@@ -239,13 +178,6 @@ def _runs(row: np.ndarray) -> list[tuple[int, int]]:
 
 
 def cross_sections(profile: Profile, depth_mm: np.ndarray) -> pd.DataFrame:
-    """Per-layer table: width, depth, area, and running volume.
-
-    Each separate run of solid pixels in a row becomes its own elliptical
-    cross-section. That matters for a bent part: a horizontal slice through an
-    elbow can cut both arms, and treating the row as one wide blob would
-    invent material in the gap between them.
-    """
     rows = []
     g = profile.grid_mm
     z0 = int(round(profile.z_mm[0] / g))
@@ -313,22 +245,10 @@ def hull_volume_mm3(sections: pd.DataFrame, grid_mm: float) -> float:
     return float(sections["area_mm2"].sum() * grid_mm) if not sections.empty else 0.0
 
 
-# ------------------------------------------------------------------ checking
 
 def frame_agreement(profile: Profile, crop: np.ndarray, mm_per_px: float
                     ) -> tuple[float, np.ndarray] | None:
-    """How well the reconstruction explains one real frame.
 
-    The model is the finished part, so it is truncated at the height the object
-    had actually reached in this frame before comparing. Returns the
-    intersection-over-union with the observed mask, and the model's outline in
-    the crop's own pixel coordinates so it can be drawn on the frame.
-
-    IoU against frames the model was built from is not an independent test —
-    it is a goodness-of-fit. It catches the failures that matter here: a
-    reconstruction that has drifted sideways, lost the taper, or been distorted
-    by a bad scale.
-    """
     nz, nx = profile.silhouette.shape
     g = profile.grid_mm
     obs = _frame_silhouette(crop, mm_per_px, nz, nx, g)
@@ -340,13 +260,12 @@ def frame_agreement(profile: Profile, crop: np.ndarray, mm_per_px: float
     top = int(rows.max())
 
     model = profile.silhouette.copy()
-    model[top + 1:] = 0                      # the part had not grown past here
+    model[top + 1:] = 0                      
     inter = np.logical_and(model, obs).sum()
     union = np.logical_or(model, obs).sum()
     if union == 0:
         return None
 
-    # model outline back in crop pixels, inverting _frame_silhouette's anchor
     ys, xs = np.nonzero(crop > 127)
     base = ys.max()
     band = ys >= base - max(3.0, 2.0 / max(mm_per_px, 1e-6))
@@ -363,7 +282,6 @@ def frame_agreement(profile: Profile, crop: np.ndarray, mm_per_px: float
 
 def agreement_scores(profile: Profile, frames: pd.DataFrame, masks_dir,
                      limit: int = 400) -> pd.DataFrame:
-    """IoU of the reconstruction against a sample of the observed frames."""
     take = frames.iloc[np.linspace(0, len(frames) - 1,
                                    min(limit, len(frames))).astype(int)]
     rows = []
@@ -385,12 +303,7 @@ def agreement_scores(profile: Profile, frames: pd.DataFrame, masks_dir,
 
 def split_half(frames: pd.DataFrame, masks_dir, grid_mm: float = GRID_MM
                ) -> tuple[Profile | None, Profile | None]:
-    """Rebuild the profile from two disjoint halves of the frames.
 
-    Two independent halves of the same recording should agree. Where they do
-    not, the disagreement is the measurement's own noise — which is the only
-    honest error bar available without a reference part to measure against.
-    """
     a = frames.iloc[0::2]
     b = frames.iloc[1::2]
     return (build_profile(a, masks_dir, grid_mm),
@@ -398,7 +311,6 @@ def split_half(frames: pd.DataFrame, masks_dir, grid_mm: float = GRID_MM
 
 
 def compare(p: Profile, q: Profile) -> dict:
-    """Agreement between two profiles, on the heights they share."""
     if p is None or q is None:
         return {}
     lo = max(p.z_mm.min(), q.z_mm.min())

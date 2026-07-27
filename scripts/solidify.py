@@ -1,21 +1,3 @@
-"""[12] Solidify: build a watertight 2.5D solid of the printed object.
-
-Consumes the per-video outputs of run_seg (segmentation.parquet + masks/) and
-turns the trained YOLO printed_object masks into a metric frontal silhouette,
-then into a rounded-depth solid:
-
-  1. robust global mm/px(row) model from the bed quads (bed-slinger: the
-     scale changes as the bed moves toward/away from the camera)
-  2. select completed-object frames: confident, sharp, stabilized, not
-     occluded by the toolhead/nozzle, at the height plateau of the print
-  3. paste each mask crop back to full-frame pixels, normalize onto a common
-     0.2 mm/cell grid anchored at the object's base center, majority-vote
-  4. give every silhouette row an elliptical depth cross-section equal to its
-     visible width, then marching-cubes the voxel volume into a mesh
-
-Outputs in output/<stem>/: solid_approx.ply/.obj (mm), solid_silhouette.png,
-heightmap.png, heightmap.npy.
-"""
 
 import argparse
 import sys
@@ -55,8 +37,6 @@ FRESH_SAMPLES = 140    # frames sampled from the video in --fresh mode
 FRESH_CONF_RELAX = 0.35  # fallback conf when too few frames pass CONF_MIN
 
 
-# ---------------------------------------------------------------- loading
-
 def load_stage_outputs(out_dir: Path) -> tuple[pd.DataFrame, pd.Series]:
     seg = pd.read_parquet(out_dir / "segmentation.parquet")
     frames = pd.read_parquet(out_dir / "frames.parquet")
@@ -67,9 +47,6 @@ def load_stage_outputs(out_dir: Path) -> tuple[pd.DataFrame, pd.Series]:
 
 
 def verify_class_sanity(seg: pd.DataFrame) -> None:
-    """Refuse to run on parquets produced with the old swapped class order
-    (toolhead was labeled printed_object, so every saved mask is the
-    toolhead)."""
     stale_msg = (
         "segmentation.parquet looks like it was produced with the old swapped "
         "class order in config.yaml (printed_object <-> toolhead). Fix the "

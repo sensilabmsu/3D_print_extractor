@@ -106,9 +106,7 @@ def process_video(video_cfg: dict, cfg: dict) -> None:
     df["gap_mm_smooth"] = df["gap_mm"].rolling(9, center=True, min_periods=3).median()
     df.to_parquet(out_dir / "nozzle_gap.parquet")
 
-    # Gap events are reported as defects by stage 13 (defect_report.py),
-    # which timestamps them and puts them next to every other defect; this
-    # stage only needs to produce the per-frame signal and a quick-look plot.
+
     events = find_events(df, ncfg["event_gap_mm"], ncfg["event_min_frames"])
 
     fig, ax = plt.subplots(figsize=(14, 4))

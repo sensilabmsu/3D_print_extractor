@@ -61,8 +61,7 @@ def order_corners(quad: np.ndarray) -> np.ndarray:
 
 
 class FrameScale:
-    """Per-frame metric scale from the bed quad (preferred) with a global
-    Calibration fallback when the quad is occluded or mis-fit."""
+
 
     def __init__(self, bed_size_mm: float, fallback: "Calibration | None" = None):
         self.bed_size_mm = bed_size_mm
@@ -71,14 +70,13 @@ class FrameScale:
         self._quad = None
 
     def update(self, quad: np.ndarray | None) -> bool:
-        """Returns True if the quad produced a usable homography."""
         self._H, self._quad = None, None
         if quad is None:
             return False
         fl, fr, br, bl = quad
         front = np.linalg.norm(fr - fl)
         back = np.linalg.norm(br - bl)
-        # sanity: perspective shrinks the back edge, never by more than ~2.5x
+
         if front < 50 or back < 50 or not (0.4 < back / front < 1.6):
             return False
         self._H = homography_from_corners(quad, self.bed_size_mm)
@@ -107,7 +105,6 @@ QUAD_COLS = [f"bed_q{i}{a}" for i in range(4) for a in "xy"]
 
 
 def quad_from_row(r) -> np.ndarray | None:
-    """Rebuild the bed quad (FL, FR, BR, BL) from a segmentation.parquet row."""
     try:
         q = np.array([[r[f"bed_q{i}x"], r[f"bed_q{i}y"]] for i in range(4)],
                      np.float64)
@@ -117,17 +114,7 @@ def quad_from_row(r) -> np.ndarray | None:
 
 
 def fit_scale_from_quads(quads: list, bed_size_mm: float):
-    """Robust global mm_per_px(image_row) from many pooled bed quads.
 
-    Why this exists: a *single* frame's bed quad is often a half-bed fit when
-    the toolhead or the growing object hides part of the plate, which inflates
-    mm/px by ~2x. Pooling every frame's quad and fitting one line fixes that.
-
-    On a ground plane, px-per-mm (= 1/scale) is linear in the image row, so
-    that is what gets fitted, with three rounds of MAD outlier rejection.
-    Returns a callable ``scale(y_px) -> mm_per_px``, or None if there is not
-    enough evidence.
-    """
     fs = FrameScale(bed_size_mm)
     ys, ss = [], []
     for quad in quads:
@@ -159,7 +146,6 @@ def fit_scale_from_quads(quads: list, bed_size_mm: float):
 
 
 def fit_scale_model(seg, bed_size_mm: float):
-    """Global mm_per_px(row) from every bed quad in a segmentation.parquet."""
     if not all(c in seg.columns for c in QUAD_COLS):
         return None
     quads = [quad_from_row(r) for _, r in seg.dropna(subset=QUAD_COLS).iterrows()]
@@ -181,12 +167,10 @@ class Calibration:
             json.dump(self.data, f, indent=2)
 
     def mm_per_px(self, y_px: float) -> float:
-        """Scale at a given image row (bed-position dependent)."""
         d = self.data
         return d["mm_per_px_front"] + d["slope_mm_per_px_per_y"] * (
             y_px - d["front_edge_y_px"])
 
     def px_to_bed_mm(self, pts_px: np.ndarray) -> np.ndarray:
-        """Project image points onto the bed plane (mm coordinates)."""
         pts = pts_px.reshape(-1, 1, 2).astype(np.float64)
         return cv2.perspectiveTransform(pts, self.H).reshape(-1, 2)

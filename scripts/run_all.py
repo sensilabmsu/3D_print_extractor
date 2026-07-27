@@ -1,23 +1,3 @@
-"""Run the whole pipeline for a video, in the right order, skipping what is done.
-
-This is the front door. Everything else in scripts/ is a single stage that can
-also be run on its own; this just knows the order they go in and which ones are
-already up to date.
-
-    python scripts/run_all.py --video 3.54pm            # do whatever is needed
-    python scripts/run_all.py --video 3.54pm --status   # show state, run nothing
-    python scripts/run_all.py --video 3.54pm --from 10  # redo from stage 10 on
-    python scripts/run_all.py --video 3.54pm --only 13  # just one stage
-    python scripts/run_all.py --video 3.54pm --force    # redo everything
-
-A stage is "up to date" when all of its outputs exist and none of its inputs is
-newer than they are, so a re-run after editing config.yaml or re-segmenting only
-repeats the work that actually depends on what changed.
-
-Model training (stages 03 and 04) is NOT part of this. It is a one-off that
-produces models/yolo11s-seg-print/weights/best.pt and needs human label
-correction in between — see documentation.md §5.
-"""
 
 import argparse
 import subprocess
@@ -39,13 +19,12 @@ class Stage:
     title: str
     outputs: tuple[str, ...]
     inputs: tuple[str, ...] = ()
-    needs_video: bool = False        # reads the MP4, so it is slow
+    needs_video: bool = False        
     minutes: str = "fast"
     note: str = ""
     extra_args: tuple[str, ...] = field(default_factory=tuple)
 
 
-# The per-video pipeline, in dependency order.
 PIPELINE: tuple[Stage, ...] = (
     Stage("01", "extract_frames", "Index frames, score blur, pick a reference",
           outputs=("frames.parquet", "video_meta.parquet", "reference.jpg"),
@@ -150,8 +129,7 @@ def run_stage(stage: Stage, cfg_path, video_arg: str, extra: list[str]) -> bool:
 
 
 def print_plan(rows, stem: str) -> None:
-    # pad the visible text first, then wrap in colour — padding a string that
-    # already contains escape codes counts them and breaks the columns
+
     mark = {"done": ("✓ up to date", "32"), "stale": ("● stale", "33"),
             "missing": ("● not run", "33"), "skip": ("- skipped", "90")}
     print(f"\n  Pipeline state for \033[1m{stem}\033[0m\n")
@@ -212,11 +190,7 @@ def main():
 
         started = args.from_stage is None
         rows, todo = [], []
-        # Outputs that this run will rewrite. A stage whose input is in this
-        # set must re-run even if it looks current right now, because the file
-        # it depends on has not been regenerated *yet* — without this, a
-        # downstream stage is judged against a soon-to-be-stale timestamp and
-        # silently skipped.
+
         will_rewrite: set[str] = set()
         for stage in PIPELINE:
             if args.from_stage and stage.num == args.from_stage:

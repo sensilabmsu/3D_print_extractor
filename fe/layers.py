@@ -3,9 +3,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-# quad_from_row lives in fe.calibrate (it builds a bed quad); re-exported here
-# so existing `from fe.layers import quad_from_row` imports keep working.
-from fe.calibrate import quad_from_row  # noqa: F401
+from fe.calibrate import quad_from_row  
 
 def mask_edges(mask_path: Path) -> tuple[float, float, float, float] | None:
     """Median top and bottom row of the object, its width, and its centre
@@ -24,10 +22,7 @@ def mask_edges(mask_path: Path) -> tuple[float, float, float, float] | None:
 
     top_med, bot_med = float(np.median(tops)), float(np.median(bottoms))
 
-    # Horizontal anchor = centroid of the bottom quarter of the object. The
-    # object only grows upward, so its base is the one part that should not
-    # move; averaging a whole band (rather than the last row or the bounding
-    # box) keeps this stable against ragged mask edges.
+
     band_top = int(max(0, bot_med - max(3.0, 0.25 * (bot_med - top_med))))
     band = crop[band_top:int(bot_med) + 1, :]
     xs = np.nonzero(band > 127)[1]
@@ -37,15 +32,6 @@ def mask_edges(mask_path: Path) -> tuple[float, float, float, float] | None:
 
 def height_series(seg: pd.DataFrame, masks_dir: Path, scale,
                   scale_model=None) -> pd.DataFrame:
-    """Per-frame object height/width in mm from the saved mask crops.
-
-    ``scale_model`` is the pooled global mm_per_px(row) callable from
-    fe.calibrate.fit_scale_model. When present it takes priority over the
-    per-frame bed quad, because single-frame quads are frequently half-bed
-    fits (occlusion) that inflate the scale roughly 2x. ``scale`` is the
-    per-frame FrameScale, kept as the fallback and still used to project the
-    object base onto bed coordinates.
-    """
     rows = []
     for _, r in seg.iterrows():
         if not isinstance(r.get("object_mask_file"), str):
@@ -112,7 +98,6 @@ def detect_layer_steps(heights:pd.DataFrame, layer_height_mm: float, fps_effecti
     df = pd.DataFrame(layers)
     if df.empty:
         return df
-    # assign layer indices from height (robust to missed/merged segments)
     df["layer_idx"] = np.maximum(0, np.round(df["height_mm"] / layer_height_mm)
                                  ).astype(int)
     return df

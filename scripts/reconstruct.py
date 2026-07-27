@@ -1,35 +1,3 @@
-"""[09] Reconstruct the printed part, layer by layer, from every frame.
-
-Measures the object's width at every height by pooling thousands of frames,
-turns that profile into a solid, and reports dimensions, per-layer geometry and
-volume — together with an honest estimate of how repeatable the measurement is.
-
-    python scripts/reconstruct.py --video 3.54pm
-    python scripts/reconstruct.py --video 3.54pm --depth axisymmetric
-    python scripts/reconstruct.py --video 3.54pm --depth 16.0
-    python scripts/reconstruct.py --video 3.54pm --no-check   # skip split-half
-
-What is measured and what is assumed
-------------------------------------
-Measured: the height of the part, its width at every layer, the outline, and
-how much those vary between frames.
-
-Assumed: the depth (front-to-back extent). One fixed camera 11.5 degrees above
-the bed never sees the part from the side, so depth cannot be recovered — see
-fe/profile.py. The default ``planar`` model gives every layer the same depth,
-measured from the tube diameter at the top of the part, which is right for a
-part that bends in the image plane such as a pipe elbow. ``axisymmetric``
-instead sets depth = width at each height, which is right for a body of
-revolution. The report prints the volume under both so the assumption is
-visible rather than buried.
-
-Outputs in output/<video>/:
-    reconstruction.png        profile, cross-sections, agreement check
-    reconstruction_3d.png     three views of the reconstructed solid
-    reconstruction.ply/.obj   the solid, in millimetres
-    reconstruction.xlsx       per-layer width, depth, area, running volume
-"""
-
 import argparse
 import sys
 from pathlib import Path
@@ -54,11 +22,6 @@ from fe.profile import (agreement_scores, build_profile, build_volume, compare,
 
 
 def usable_frames(out_dir: Path, cfg: dict) -> pd.DataFrame:
-    """Frames where the object was genuinely tracked.
-
-    Reuses the same quality gate the defect detector uses, so a frame the rest
-    of the program refuses to measure does not quietly shape the geometry here.
-    """
     seg = pd.read_parquet(out_dir / "segmentation.parquet")
     heights = pd.read_parquet(out_dir / "heights.parquet")
     frames = pd.read_parquet(out_dir / "frames.parquet")
@@ -78,8 +41,7 @@ def usable_frames(out_dir: Path, cfg: dict) -> pd.DataFrame:
 def mesh_from_volume(vol: np.ndarray, grid_mm: float) -> trimesh.Trimesh:
     f = gaussian_filter(vol.astype(np.float32), sigma=1.0)
     verts, faces, _, _ = marching_cubes(f, level=0.5, spacing=(grid_mm,) * 3)
-    # marching-cubes axes are (layer, depth, width); printers think in
-    # X = width, Y = depth, Z = height above the base
+
     x = verts[:, 2] - verts[:, 2].mean()
     y = verts[:, 1] - verts[:, 1].mean()
     z = verts[:, 0] - verts[:, 0].min()
@@ -95,7 +57,6 @@ def fig_profile(prof, sections, check, stem, depth_model, out_png):
     gs = fig.add_gridspec(2, 2, height_ratios=[1, 1], hspace=0.52, wspace=0.24,
                           left=0.07, right=0.98, top=0.88, bottom=0.08)
 
-    # --- width against height, with the spread across frames
     ax = fig.add_subplot(gs[0, 0])
     style_ax(ax, grid_axis="both")
     ax.fill_between(prof.z_mm, prof.width_lo, prof.width_hi, color=SERIES[0],
@@ -113,7 +74,6 @@ def fig_profile(prof, sections, check, stem, depth_model, out_png):
     title(ax, "Width at every layer",
           "measured — pooled over every frame that had printed that height")
 
-    # --- how many frames back each height
     ax = fig.add_subplot(gs[0, 1])
     style_ax(ax, grid_axis="both")
     ax.fill_between(prof.z_mm, 0, prof.n_frames, color=SERIES[2], alpha=0.55, lw=0)
@@ -122,7 +82,6 @@ def fig_profile(prof, sections, check, stem, depth_model, out_png):
     title(ax, "Evidence behind each layer",
           "the top of the part is seen by the fewest frames, so trust it least")
 
-    # --- the measured outline
     ax = fig.add_subplot(gs[1, 0])
     style_ax(ax, grid_axis="both")
     g = prof.grid_mm
@@ -140,7 +99,6 @@ def fig_profile(prof, sections, check, stem, depth_model, out_png):
     title(ax, "Measured outline (front view)",
           "the consensus silhouette every dimension is derived from")
 
-    # --- repeatability
     ax = fig.add_subplot(gs[1, 1])
     style_ax(ax, grid_axis="both")
     if check:
@@ -176,12 +134,7 @@ def fig_profile(prof, sections, check, stem, depth_model, out_png):
 
 def fig_check(out_dir: Path, video_path: Path, prof, frames, scores, stem,
               out_png) -> None:
-    """The reconstruction drawn back onto the frames it came from.
 
-    Numbers are easy to trust wrongly. This puts the reconstructed outline on
-    top of the real part so the fit can be judged by eye, at four moments
-    spread through the print.
-    """
     try:
         import cv2
         from fe.io_video import read_frame
@@ -283,7 +236,6 @@ def fig_3d(mesh, stem, depth_model, out_png):
     plt.close(fig)
 
 
-# ------------------------------------------------------------------ driver
 
 def process_video(video_cfg: dict, cfg: dict, depth_model: str,
                   do_check: bool) -> None:
@@ -316,7 +268,6 @@ def process_video(video_cfg: dict, cfg: dict, depth_model: str,
     print(f"  depth model   {depth_model} -> {depth.min():.1f}–{depth.max():.1f} mm")
     print(f"  solid hull    {vol_mm3 / 1000:6.2f} cm³")
 
-    # both depth models, so the assumption's cost is explicit
     other = "axisymmetric" if depth_model == "planar" else "planar"
     try:
         alt = hull_volume_mm3(cross_sections(prof, depth_for(prof, other)),

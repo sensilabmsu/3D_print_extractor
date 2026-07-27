@@ -1,35 +1,14 @@
-"""One visual language for every figure this project produces.
-
-Research figures get read by people who were not in the room. They have to be
-legible without a caption, consistent between stages, and honest about missing
-data. Everything here exists to make that automatic rather than a matter of
-whoever wrote the plot.
-
-Rules encoded here:
-
-* **Severity is a status, not a series.** The four status colours are reserved
-  for good/warning/serious/critical and are never reused for a data series, and
-  they always ship with an icon and a word so severity never rests on colour
-  alone (colour-blind readers, greyscale printing).
-* **Never two y-scales on one plot.** Two quantities of different units get two
-  stacked panels sharing the x-axis. A dual axis invents a correlation by an
-  arbitrary choice of scaling — the single most common way a chart misleads.
-* **Recessive chrome.** Hairline grid and axes one shade off the surface, thin
-  marks, generous padding. The data is the only loud thing.
-"""
 
 import matplotlib.pyplot as plt
 
-# --- ink and surfaces
-SURFACE = "#fcfcfb"      # chart surface
-PAGE = "#f9f9f7"         # page behind the chart
-INK = "#0b0b0b"          # primary text
-INK_2 = "#52514e"        # secondary text
-MUTED = "#898781"        # axis labels, annotations
-GRID = "#e1e0d9"         # hairline gridlines
-AXIS = "#c3c2b7"         # baselines
+SURFACE = "#fcfcfb"      
+PAGE = "#f9f9f7"         
+INK = "#0b0b0b"         
+INK_2 = "#52514e"       
+MUTED = "#898781"        
+GRID = "#e1e0d9"         
+AXIS = "#c3c2b7"        
 
-# --- data series (categorical slots, assigned in fixed order, never cycled)
 SERIES = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100")
 
 # --- status palette: reserved for severity only
@@ -42,7 +21,6 @@ FONT = ["system-ui", "-apple-system", "Helvetica Neue", "DejaVu Sans"]
 
 
 def style_ax(ax, *, grid_axis: str = "x") -> None:
-    """Recessive chrome: no box, hairline grid, muted ticks."""
     ax.set_facecolor(SURFACE)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
@@ -62,14 +40,7 @@ def new_figure(figsize) -> plt.Figure:
 
 
 def title(ax, text: str, subtitle: str = "") -> None:
-    """Left-aligned title, with an optional explanatory line beneath it.
 
-    The subtitle is where a figure says what the reader should take away —
-    figures in this project are expected to stand alone.
-
-    Both lines are drawn as offset annotations rather than via set_title, so
-    their spacing is explicit and the two can never overlap each other.
-    """
     if subtitle:
         ax.annotate(text, xy=(0, 1), xycoords="axes fraction",
                     xytext=(0, 24), textcoords="offset points",
@@ -84,7 +55,6 @@ def title(ax, text: str, subtitle: str = "") -> None:
 
 
 def severity_handles(present=SEVERITIES):
-    """Legend handles carrying icon + word, so colour is never the only cue."""
     return [plt.Line2D([], [], marker="s", ls="", ms=7,
                        color=SEVERITY_COLOR[s],
                        label=f"{SEVERITY_ICON[s]} {s}")
@@ -96,7 +66,6 @@ def footer(fig, text: str) -> None:
 
 
 def no_data(ax, message: str) -> None:
-    """Say 'not measured' explicitly. Blank space reads as 'nothing wrong'."""
     ax.text(0.5, 0.5, message, transform=ax.transAxes, ha="center", va="center",
             fontsize=9.5, color=MUTED, style="italic")
     ax.set_xticks([])

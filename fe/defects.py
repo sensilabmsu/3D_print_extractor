@@ -1,15 +1,3 @@
-"""Per-frame defect *signals* measured from mask crops and stabilized pixels.
-
-Each function here answers "how bad does this frame look, numerically" for one
-kind of problem. None of them decide whether a defect occurred — that is
-fe.defect_events' job, which needs the whole video to know what "unusual"
-means for this print.
-
-All of these read the padded object mask crops written by
-fe.segment.save_object_mask, so they are cheap: no video decode except for
-`stringing`, which needs the actual pixels above the object.
-"""
-
 import cv2
 import numpy as np
 
@@ -18,11 +6,6 @@ MIN_ROWS = 20
 
 
 def _highpass_std(profile: np.ndarray, highpass_px: int) -> float | None:
-    """Std of a 1-D profile after removing its smooth trend.
-
-    The object's real silhouette is a smooth curve; defects are the
-    high-frequency residue left when that curve is subtracted.
-    """
     if len(profile) < MIN_COLS:
         return None
     k = max(5, 2 * highpass_px + 1) | 1          # odd kernel
@@ -32,11 +15,7 @@ def _highpass_std(profile: np.ndarray, highpass_px: int) -> float | None:
 
 
 def top_edge_roughness(mask_crop: np.ndarray, highpass_px: int) -> float | None:
-    """Raggedness of the object's top edge, in pixels.
 
-    A clean print's top edge is smooth; material disturbed before it solidifies
-    leaves a high-frequency ripple.
-    """
     cols = np.where(mask_crop.max(axis=0) > 127)[0]
     if len(cols) < MIN_COLS:
         return None
@@ -45,15 +24,6 @@ def top_edge_roughness(mask_crop: np.ndarray, highpass_px: int) -> float | None:
 
 
 def side_edge_wobble(mask_crop: np.ndarray, highpass_px: int) -> float | None:
-    """Waviness of the object's left and right walls, in pixels.
-
-    Vibration reaching the toolhead prints as ringing — the walls stop being
-    straight and start rippling. Measured as the high-frequency deviation of
-    each side profile, averaged over the two sides.
-
-    The top 15% of rows are skipped: that band is the layer currently being
-    printed, which is legitimately uneven and would swamp the signal.
-    """
     rows = np.where(mask_crop.max(axis=1) > 127)[0]
     if len(rows) < MIN_ROWS:
         return None
@@ -79,10 +49,7 @@ def side_edge_wobble(mask_crop: np.ndarray, highpass_px: int) -> float | None:
 
 def stringing_score(gray_stab: np.ndarray, obj_top_y: float,
                     x1: float, x2: float, band_px: int) -> float | None:
-    """Edge density in the empty band just above the object.
 
-    Nothing should be there. Strands of oozed filament show up as edges.
-    """
     y0 = int(max(0, obj_top_y - band_px))
     y1 = int(max(0, obj_top_y - 2))
     xa, xb = int(max(0, x1)), int(min(gray_stab.shape[1], x2))

@@ -1,15 +1,3 @@
-"""[10] Measure per-frame defect signals for one or more videos.
-
-This stage only *measures*; it does not decide what is a defect. It walks the
-video once and writes one row per analysed frame to defect_signals.parquet.
-
-Deciding which excursions are real defects, timestamping them, and reporting
-them is scripts/defect_report.py [13] — kept separate because this stage is
-slow (it decodes video) while threshold tuning needs to be instant.
-
-    python scripts/defects.py --video 3.54pm
-    python scripts/defects.py --video 3.54pm --no-video   # skip stringing, ~50x faster
-"""
 
 import argparse
 import sys
@@ -28,7 +16,6 @@ from fe.stabilize import warp_frame
 
 
 def mask_signals(masks_dir: Path, seg: pd.DataFrame, dcfg: dict) -> pd.DataFrame:
-    """Signals that need only the saved mask crops — no video decode."""
     rows = []
     for _, r in tqdm(seg.iterrows(), total=len(seg), unit="mask",
                      desc="  mask signals"):
@@ -48,7 +35,6 @@ def mask_signals(masks_dir: Path, seg: pd.DataFrame, dcfg: dict) -> pd.DataFrame
 
 def stringing_signal(video_path: Path, seg: pd.DataFrame, heights: pd.DataFrame,
                      stab: pd.DataFrame, stride: int, band_px: int) -> pd.DataFrame:
-    """Edge density above the object — the one signal that needs real pixels."""
     seg_i = seg.set_index("frame_idx")
     h_i = heights.set_index("frame_idx")
     rows = []
@@ -87,7 +73,6 @@ def process_video(video_cfg: dict, cfg: dict, use_video: bool) -> None:
     stab = pd.read_parquet(out_dir / "stabilization.parquet").set_index("frame_idx")
     dcfg = cfg["defects"]
 
-    # start from every analysed frame so gaps stay visible as gaps
     sig = frames[["frame_idx", "t_video_s", "is_blurry"]].copy()
 
     keep = [c for c in ("printed_object_area_px", "printed_object_conf",
@@ -119,14 +104,11 @@ def process_video(video_cfg: dict, cfg: dict, use_video: bool) -> None:
         sig["stringing"] = np.nan
         print("  --no-video: stringing skipped")
 
-    # a blurry frame's edge measurements are meaningless
     for col in ("roughness_px", "wobble_px", "stringing"):
         if col in sig.columns:
             sig.loc[sig["is_blurry"].fillna(False), col] = np.nan
 
-    # The gap is only a real measurement when the nozzle TIP was segmented.
-    # scripts/nozzle_gap.py falls back to the bottom of the whole toolhead box,
-    # which sits tens of mm above the tip and yields a meaningless "gap".
+
     gap_path = out_dir / "nozzle_gap.parquet"
     tip_rate = (seg["nozzle_tip_conf"].notna().mean()
                 if "nozzle_tip_conf" in seg.columns else 0.0)

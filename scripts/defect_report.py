@@ -1,23 +1,3 @@
-"""[13] Name the defects, timestamp them, and explain them in pictures.
-
-Reads defect_signals.parquet (stage 10), applies the defect catalogue in
-fe/defect_events.py, puts every event on the wall clock via fe/sync.py, joins
-road conditions when sensor logs exist, and produces a visual report:
-
-    defect_report.html    open this — everything, in reading order
-    defect_report.pdf     the same figures, print/appendix ready
-    defect_overview.png   1. how many defects, of what kind, how much was visible
-    defect_timeline.png   2. when they happened, against print height and road
-    defect_signals.png    3. the evidence: every signal against its threshold
-    defect_frames.png     4. the actual video frames at the worst moments
-    defect_report.xlsx    the numeric record (Events / Summary / Signals)
-
-Fast — seconds, no video decode except the handful of evidence frames — so
-thresholds can be tuned freely without re-running stage 10.
-
-    python scripts/defect_report.py --video 3.54pm
-    python scripts/defect_report.py --video 3.54pm --no-frames
-"""
 
 import argparse
 import base64

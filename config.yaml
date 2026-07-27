@@ -4,28 +4,28 @@ videos:
   # 20.54 starts right where it ends -> consecutive recordings). The MP4
   # creation_time tags are unreliable (identical across both files); the
   # IMU cross-correlation in stage 11 refines these to sub-second.
-  - path: "/Users/prashidha/Desktop/New folder/2pm_video.MP4"
+  - path: "/Users/prashidha/Desktop/New folder/2pm_video.MP4" # Add path to your video
     start_time_utc: "2026-04-30 19:02:00"
     bed_roi: [2050, 1690, 400, 140]   # plate front-edge handle slots (ref frame px)
-  - path: "/Users/prashidha/Desktop/New folder/2.14pm_video.MP4"
+  - path: "/Users/prashidha/Desktop/New folder/2.14pm_video.MP4" # Add path to your video
     start_time_utc: "2026-04-30 19:14:00"
     bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
-  - path: "/Users/prashidha/Desktop/New folder/3pm_video.MP4"
+  - path: "/Users/prashidha/Desktop/New folder/3pm_video.MP4" # Add path to your video
     start_time_utc: "2026-04-30 20:01:00"
     bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
-  - path: "/Users/prashidha/Desktop/New folder/3.13pm_video.MP4"
+  - path: "/Users/prashidha/Desktop/New folder/3.13pm_video.MP4" # Add path to your video
     start_time_utc: "2026-04-30 20:13:00"
     bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
-  - path: "/Users/prashidha/Desktop/New folder/3.42pm_video.MP4"
+  - path: "/Users/prashidha/Desktop/New folder/3.42pm_video.MP4" # Add path to your video
     start_time_utc: "2026-04-30 20:42:00"
     bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
-  - path: "/Users/prashidha/Desktop/New folder/3.54pm_video.MP4"
+  - path: "/Users/prashidha/Desktop/New folder/3.54pm_video.MP4" # Add path to your video
     start_time_utc: "2026-04-30 20:54:00"
     bed_roi: [1560, 1500, 700, 140]   # plate front label "256x256x256"
   
 
-output_dir: "/Users/prashidha/Desktop/Road test/extractor/output"
-models_dir: "/Users/prashidha/Desktop/Road test/extractor/models"
+output_dir: "/Users/prashidha/Desktop/Road test/extractor/output" #Add path to your output directory
+models_dir: "/Users/prashidha/Desktop/Road test/extractor/models" #Add path to your model directory
 
 
 
@@ -89,9 +89,4 @@ timeline:
   resample_hz: 1.0
 
 
-
-sensors:
-  gpx_path: "/Users/prashidha/Desktop/Road test/344 pm/30-Apr-2026-1604.gpx"
-  mcap_path: "/Users/prashidha/Desktop/Road test/imu_data/rosbag2_2026_04_30-20_03_46/rosbag2_2026_04_30-20_03_46_0.mcap"
-  app_dir: "/Users/prashidha/Desktop/Road test/code/app"  
 

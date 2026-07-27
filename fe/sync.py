@@ -1,24 +1,3 @@
-"""Putting video time on the wall clock, and the wall clock on the road.
-
-Three clocks have to be reconciled before anything can be called
-"synchronized":
-
-  * **video time** — seconds from the start of an MP4. Exact, but its zero
-    point is only as good as ``videos[].start_time_utc`` in config.yaml,
-    because the MP4 creation_time tags in this dataset are unreliable.
-  * **IMU time** — ROS 2 header stamps, true UTC.
-  * **GPS time** — GPX point timestamps, true UTC.
-
-The trick that ties them together: the camera is bolted to the same truck as
-the IMU, so the *residual shake* left over after stabilization is a direct
-optical measurement of road vibration. Cross-correlating that against IMU
-acceleration recovers the video's true clock offset to about a second, which
-is far better than the hand-entered start time.
-
-Everything degrades gracefully: with no sensor logs you still get UTC
-timestamps from ``start_time_utc``, just without the refinement or the road
-context.
-"""
 
 from pathlib import Path
 import sys
@@ -82,11 +61,7 @@ def load_sensors(cfg: dict) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
 
 def find_clock_offset(feat: pd.DataFrame, imu: pd.DataFrame,
                       signal: str = "residual_px") -> tuple[float | None, float]:
-    """Cross-correlate the video's shake signal against IMU accel RMS.
 
-    Returns ``(offset_s, peak_correlation)`` where offset_s is the number of
-    seconds to ADD to the video clock (positive = the video clock was early).
-    """
     if imu is None or signal not in feat.columns:
         return None, float("nan")
     a = feat.set_index("t")[signal].dropna()
@@ -113,14 +88,6 @@ def find_clock_offset(feat: pd.DataFrame, imu: pd.DataFrame,
 
 
 class VideoClock:
-    """Maps video seconds to UTC, with the IMU-refined offset when available.
-
-    ``quality`` is one of:
-      ``imu_locked``   offset refined by cross-correlation, correlation good
-      ``imu_weak``     offset refined but the correlation peak is weak
-      ``config_only``  no IMU; timestamps rest on start_time_utc alone
-    """
-
     def __init__(self, start_utc: pd.Timestamp, offset_s: float = 0.0,
                  corr: float = float("nan"), quality: str = "config_only"):
         self.start_utc = start_utc
@@ -158,7 +125,6 @@ class VideoClock:
 def attach_road_context(events: pd.DataFrame, imu: pd.DataFrame | None,
                         gps: pd.DataFrame | None,
                         on: str = "t_utc") -> pd.DataFrame:
-    """Join road conditions onto each event at the moment it started."""
     if events.empty:
         return events
     out = events.sort_values(on)

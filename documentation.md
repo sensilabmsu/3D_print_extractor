@@ -32,6 +32,7 @@ it looked like.
 8. [Extending the program](#8-extending-the-program)
 9. [Troubleshooting](#9-troubleshooting)
 10. [Project status and known limits](#10-project-status-and-known-limits)
+11. [Training the segmentation model (Roboflow workflow)](#11-training-the-segmentation-model-roboflow-workflow)
 
 ---
 
@@ -40,7 +41,7 @@ it looked like.
 ### Install (once)
 
 ```bash
-cd "/Users/prashidha/Desktop/Road test/extractor"
+cd "/Users/prashidha/Desktop/Road test/extractor" #Change with your directory path
 
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
@@ -129,9 +130,8 @@ Every script takes `--config` and (except 01/03/04) `--video <substring>`.
 | 08 | `layers.py` | Converts the object's pixels into **millimetres**, and finds where each printed layer starts | no | ~1 min |
 | 09 | `reconstruct.py` | **Reconstructs the printed part** layer by layer — width at every layer, dimensions, volume, and a 3D solid | yes | ~3 min |
 | 10 | `defects.py` | **Measures** the defect signals — surface roughness, wall wobble, stringing | yes | ~10 min |
-| 12 | `solidify.py` | Older single-silhouette 3D solid; kept for its `--fresh` / `--offline` modes | no | ~2 min |
-| 11 | `timeline.py` | Puts every measurement on the wall clock at 1 Hz and joins the IMU/GPS | no | ~1 min |
-| 13 | `defect_report.py` | **Decides** what counts as a defect, timestamps it, and draws the report | a little | ~1 min |
+| 11 | `solidify.py` | Older single-silhouette 3D solid; kept for its `--fresh` / `--offline` modes | no | ~2 min |
+| 12 | `defect_report.py` | **Decides** what counts as a defect, timestamps it, and draws the report | a little | ~1 min |
 
 Note the split between **10** and **13**: stage 10 measures and is slow, stage
 13 judges and is instant. You can retune thresholds and rebuild the whole report
@@ -275,8 +275,6 @@ cannot recover.
 
 ### Optional steps
 
-- **`timeline.py`** — a 1 Hz table of everything, aligned to UTC and joined to
-  the IMU/GPS (`timeline.xlsx`).
 - **`solidify.py`** — the earlier reconstruction. Superseded by stage 09 for
   accuracy (it assumes depth = width, which inflates a non-round part), but it
   keeps two useful modes: `--fresh` runs the model in memory straight from the
@@ -285,14 +283,16 @@ cannot recover.
 
 ### Re-training the model (only when you need to)
 
-This is a separate, occasional workflow:
+This is a separate, occasional workflow — you only touch it when adding a new
+class or new footage, or when correcting labels to improve accuracy. The short
+version:
 
 ```bash
 # 1. auto-label a sample of frames (check the overlays first)
 .venv/bin/python scripts/autolabel.py --pilot 40      # inspect output/autolabel_pilot/overlays/
 .venv/bin/python scripts/autolabel.py                 # full run
 
-# 2. correct the labels by hand (Roboflow was used for this project)
+# 2. correct the labels by hand in Roboflow, then export a YOLOv11 dataset
 
 # 3. fine-tune
 .venv/bin/python scripts/train_seg.py --data extractor.v1i.yolov11/data.yaml --epochs 100
@@ -301,6 +301,10 @@ This is a separate, occasional workflow:
 #    then re-run the pipeline for every video
 .venv/bin/python scripts/run_all.py --from 05
 ```
+
+The full, step-by-step version — extracting frames, uploading to Roboflow,
+labelling, exporting the YOLO dataset, and training — is in
+[§11](#11-training-the-segmentation-model-roboflow-workflow).
 
 ---
 
@@ -436,7 +440,7 @@ headline numbers.
 | `solid_approx.png` | The older stage-12 solid, for comparison. |
 | `debug_stab.mp4` | Raw next to stabilized — your check that shake removal worked. |
 | `motion_heatmap.jpg` | What the stabilizer considered still (blue) versus moving (red). |
-| `timeline.xlsx` | Everything at 1 Hz on the wall clock — the numeric record for analysis. |
+
 
 ---
 
@@ -612,7 +616,6 @@ All results land in `output/<video_name>/`. This folder is gitignored.
 | `heights.parquet` | 08 | Per-frame height, width, and scale in mm |
 | `layers.parquet` / `layers.png` | 08 | Detected layer steps |
 | `defect_signals.parquet` | 10 | Every per-frame defect signal |
-| `timeline.parquet` / `.xlsx` | 11 | Everything at 1 Hz on the wall clock |
 | `solid_approx.ply/.obj/.png` | 12 | The reconstructed 3D solid (millimetres) |
 | `solid_silhouette.png`, `heightmap.png/.npy` | 12 | Silhouette and top-down height map |
 | `reconstruction.png` / `_check.png` / `_3d.png` | 09 | **The reconstructed part**: profile, accuracy check, 3D views |
@@ -736,3 +739,182 @@ These are measured, not assumed, and they bound what any conclusion can claim:
 | `2.14pm_video`, `3.13pm_video` | Reach the finished part |
 | `2pm_video`, `3pm_video`, `3.42pm_video` | Mid-print partials |
 | `2.14pm_video` | Far and side-on; bed detection fails in the last ~11 s |
+
+---
+
+## 11. Training the segmentation model (Roboflow workflow)
+
+Everything in the pipeline downstream of stage 05 rests on one thing: a YOLO
+segmentation model that reliably finds the **bed**, **nozzle_tip**,
+**printed_object** and **toolhead**. This section is the end-to-end recipe for
+producing that model — from raw video to a `best.pt` you can point `config.yaml`
+at. You do this **only** when you add a new class, add new footage, or want to
+raise accuracy by correcting labels.
+
+The path is: **extract frames → (optionally auto-label) → upload to Roboflow →
+label / correct → export a YOLOv11 dataset → train → verify → deploy.**
+
+> 🔴 **The class order is the whole game.** Roboflow assigns class indices
+> **alphabetically** by default, which happens to match this project's order —
+> `bed, nozzle_tip, printed_object, toolhead`. If you rename classes, reorder
+> them, or add one, that alphabetical order can shift, and then every downstream
+> measurement is silently taken on the wrong object (see [§5](#5-configuration)).
+> Check the exported `data.yaml` `names:` list against `config.yaml` before you
+> train, and check the trained weights again after. This is not optional.
+
+### Step 1 — Get the training frames
+
+Stage 01 already does this for you. Every time you run `extract_frames.py` (or
+`run_all.py`) on a video, it saves one frame every `label_stride` frames (90 by
+default, ~4 s apart) into a labelling pool:
+
+```
+output/<video_name>/label_pool/<video_name>_000090.jpg
+                                <video_name>_000180.jpg
+                                ...
+```
+
+So to gather frames for training, just make sure each video has been extracted:
+
+```bash
+.venv/bin/python scripts/run_all.py --only 01          # every configured video
+# or a single one:
+.venv/bin/python scripts/extract_frames.py --video 3.54pm
+```
+
+Each `label_pool/` holds ~150 frames per video. These are full-resolution,
+already sharpness-filtered (the blurriest are dropped), and drawn from across
+the whole print — exactly what you want in a training set. Pull frames from
+**several** videos, not one, so the model sees the object at different heights,
+lighting and camera distances.
+
+**Tune the count** with `frames.label_stride` in `config.yaml`: lower it to save
+more frames (denser sampling), raise it for fewer. A few hundred labelled frames
+total is plenty for this four-class problem.
+
+### Step 2 (optional) — Pre-label automatically to save annotation time
+
+`autolabel.py` uses a text prompt → box → SAM-mask pipeline to produce a first
+draft of the labels, so you correct instead of drawing from scratch. Always run
+the pilot first and eyeball the overlays before committing:
+
+```bash
+.venv/bin/python scripts/autolabel.py --pilot 40    # writes output/autolabel_pilot/overlays/
+# inspect the overlays; if they look reasonable:
+.venv/bin/python scripts/autolabel.py               # full run
+```
+
+This is a convenience, not a requirement — you can skip straight to Roboflow and
+label by hand. `nozzle_tip` in particular is small and auto-labels poorly, so
+expect to draw most of those yourself.
+
+### Step 3 — Create a Roboflow project and upload the frames
+
+1. At [roboflow.com](https://roboflow.com), create a new project. Set the
+   project type to **Instance Segmentation** (not object detection — the
+   pipeline needs masks, not just boxes).
+2. Define the four classes **exactly** as named here, all lowercase:
+   `bed`, `nozzle_tip`, `printed_object`, `toolhead`.
+3. **Upload** the JPGs from the `label_pool/` folders. Drag the folders in, or
+   point Roboflow's uploader at them. If you auto-labelled in Step 2, upload the
+   generated annotations alongside the images so they import as a starting draft.
+
+### Step 4 — Label (or correct) every frame
+
+For each image, draw or fix a **polygon mask** per visible object:
+
+- **bed** — the print bed / build plate surface.
+- **nozzle_tip** — just the metal tip where filament exits. Small; the most
+  valuable and most under-labelled class. Extra care here directly unlocks the
+  nozzle-gap measurement (currently disabled because this class is barely
+  detected — see [§10](#10-project-status-and-known-limits)).
+- **printed_object** — the part being printed, and only the part.
+- **toolhead** — the moving print head assembly. Keep it distinct from the
+  object; confusing the two is the exact mistake that caused the historical
+  class-swap bug.
+
+Tighten masks so they hug the real boundary — a mask drawn a few percent loose
+or tight becomes measurement error later. Not every class appears in every
+frame; label only what is visible.
+
+### Step 5 — Generate a version and export as YOLOv11
+
+1. In Roboflow, add a **train/valid/test split** (e.g. 70/20/10).
+2. **Preprocessing:** resize to match the training resolution or leave at source
+   — training runs at `segmentation.imgsz` (1280) regardless.
+3. **Augmentation:** keep it minimal and geometry-preserving. The camera is
+   fixed and gravity is real, so **do not** add vertical flips or large
+   rotations — a bed above a nozzle is not a valid scene. `train_seg.py` already
+   applies light, plausible augmentation (±3° rotation, small scale/translate,
+   **no** horizontal flip), so heavy Roboflow augmentation only fights it.
+4. **Generate** the version, then **Export → Format: YOLOv11 → download zip**
+   (or use the `Download Dataset` code snippet).
+5. Unzip it into the project root. You get the structure this repo already
+   ships as `extractor.v1i.yolov11/`:
+
+   ```
+   extractor.v1i.yolov11/
+     data.yaml            # nc: 4, names: [bed, nozzle_tip, printed_object, toolhead]
+     train/images  train/labels
+     valid/images  valid/labels
+     test/images   test/labels
+   ```
+
+6. **Open `data.yaml` and confirm the `names:` order** matches `config.yaml`'s
+   `classes:` block, in the same order. This is the checkpoint that prevents the
+   class-order trap.
+
+### Step 6 — Fine-tune
+
+```bash
+.venv/bin/python scripts/train_seg.py \
+    --data extractor.v1i.yolov11/data.yaml \
+    --epochs 100
+```
+
+What `train_seg.py` does (see `scripts/train_seg.py`): starts from
+`yolo11s-seg.pt`, trains on Apple `mps` at `imgsz` 1280 with `batch: 4`,
+`patience: 25` early stopping, and the conservative augmentation above. Weights
+land in `models/yolo11s-seg-print/weights/`, and it prints the exact
+`best.pt` path to paste into `config.yaml`. Training takes **hours** on the
+laptop GPU.
+
+- **Resume** an interrupted run: `train_seg.py --resume` (reads
+  `models/yolo11s-seg-print/weights/last.pt`; data/epochs/imgsz come from the
+  checkpoint).
+- **Run on NVIDIA/CPU:** the `device="mps"` in `train_seg.py` is hard-coded —
+  change it, or reuse the `pick_device()` helper from `fe/autolabel.py`
+  (see [§8](#8-extending-the-program)).
+- **More epochs help.** The shipped weights saw only ~12 epochs; that is the
+  single biggest accuracy lever ([§8](#8-extending-the-program)).
+
+### Step 7 — Verify the class order, then deploy
+
+Before trusting a single measurement, confirm the weights emit classes in the
+order `config.yaml` expects:
+
+```bash
+.venv/bin/python -c "from ultralytics import YOLO; \
+print(YOLO('models/yolo11s-seg-print/weights/best.pt').names)"
+# expect: {0: 'bed', 1: 'nozzle_tip', 2: 'printed_object', 3: 'toolhead'}
+```
+
+If that order matches `classes:` in `config.yaml`, set the weights path and
+re-run the pipeline from segmentation onward (everything below stage 05 is stale
+until you do):
+
+```yaml
+segmentation:
+  weights: "/Users/prashidha/Desktop/Road test/extractor/models/yolo11s-seg-print/weights/best.pt"
+```
+
+```bash
+.venv/bin/python scripts/run_all.py --from 05          # every video
+# or one at a time:
+.venv/bin/python scripts/run_all.py --video 3.54pm --from 05
+```
+
+Then check `defect_frames.png` / `reconstruction_check.png` for the video: if
+the cyan outline hugs the part, the new model is doing its job. If it grabs the
+toolhead or the road, add more corrected labels for the frames it fails on and
+train again.
